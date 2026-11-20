@@ -21,6 +21,29 @@ set -u
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-composer-lib.sh"
 
+# Pi 1.5 paints its prompt marker as a separate styled cell. It is not a
+# draft, but a literal > in the legacy unprefixed editor must remain pending.
+test_pi_styled_prompt_marker() {
+  local screen out suffix identity expected reset
+  for reset in 0 39; do
+  for suffix in '' 'draft' '>'; do
+    screen=$(printf '────────────────────────\n \033[0m\033[38;2;200;200;200m>\033[%sm %s\n────────────────────────\n' "$reset" "$suffix")
+    for identity in $'pi\tdone' $'pi\tworking' $'pi\tblocked' $'bash\tidle'; do
+      out=$(fm_composer_classify_screen $'styled=1\ncursor=0\nidentity=1' "$screen" '' "$identity")
+      expected=unknown
+      if [ "$identity" = $'pi\tdone' ] && [ -z "$suffix" ]; then expected=empty; fi
+      if [ "${identity%%$'\t'*}" = pi ] && [ -n "$suffix" ]; then expected=pending; fi
+      [ "$out" = "$expected" ] || fail "Pi prompt suffix '$suffix' identity '$identity': expected $expected, got $out"
+    done
+  done
+  done
+  screen=$(printf '────────────────────────\n >\n────────────────────────\n')
+  out=$(fm_composer_classify_screen $'styled=1\ncursor=0\nidentity=1' "$screen" '' $'pi\tdone')
+  [ "$out" = pending ] || fail "legacy unprefixed Pi literal > must remain pending: $out"
+  pass "Pi styled prompt is furniture only with native Pi identity; actual drafts remain pending"
+}
+test_pi_styled_prompt_marker
+
 # classify <bordered> <content> [idle_re] -> echoes the verdict.
 classify() { fm_composer_classify_content "$@"; }
 
@@ -208,7 +231,7 @@ test_matrix_claude_named_session_titled_rule() {
   # A multiword session name renders the same way, at the same width.
   multi='────────────────── Andrew Chen ─'
   assert_screen "multiword named claude idle on herdr" empty "$CAPS_STYLED" \
-    "${idle/"$titled"/"$multi"}" '' "$claude_idle"
+    "transcript line"$'\n'"$multi"$'\n'"❯$NBSP"$'\n'"$rule"$'\n  ⏵⏵ auto mode on (shift+tab to cycle)' '' "$claude_idle"
   assert_screen "multiword named claude typed on herdr" pending "$CAPS_STYLED" \
     "transcript line"$'\n'"$multi"$'\n'"❯ fix the login bug"$'\n'"$rule" '' "$claude_idle"
   # Claude's prompt suggestion is dim ghost text, not input.

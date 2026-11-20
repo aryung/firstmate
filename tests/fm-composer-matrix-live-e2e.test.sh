@@ -116,6 +116,9 @@ check_harness_idle_empty() {  # <name> <launch-cmd...>
     CHECKED=$((CHECKED + 1))
     pass "$name ($version): real idle composer classifies empty"
     check_harness_idle_cursorless "$name" "$version" "$SESSION:$win"
+    if [ "$name" = pi ]; then
+      check_pi_draft_preservation "$version" "$SESSION:$win"
+    fi
   fi
   tmux -L "$SOCKET" kill-window -t "$SESSION:$win" 2>/dev/null || true
 }
@@ -164,6 +167,37 @@ check_harness_idle_cursorless() {  # <name> <version> <target>
   else
     CHECKED=$((CHECKED + 1))
     pass "$name ($version): the same idle pane read cursorless is not pending (verdict: $verdict)"
+  fi
+}
+
+# Pi's prompt marker must not hide actual input. This uses only a disposable
+# proven-empty editor, types without Enter, and clears its own draft afterward.
+check_pi_draft_preservation() {  # <version> <target>
+  local version=$1 target=$2 verdict i=0
+  tmux -L "$SOCKET" send-keys -t "$target" -l '# notification-input-test > preserve-draft'
+  while [ "$i" -lt 20 ]; do
+    verdict=$(fm_tmux_composer_state "$target")
+    [ "$verdict" = pending ] && break
+    sleep 0.1; i=$((i + 1))
+  done
+  tmux -L "$SOCKET" send-keys -t "$target" C-u
+  if [ "$verdict" != pending ]; then
+    FAILED=1
+    printf 'not ok - pi (%s): unsubmitted draft classified %s, expected pending\n' "$version" "$verdict" >&2
+    return 0
+  fi
+  i=0
+  while [ "$i" -lt 20 ]; do
+    verdict=$(fm_tmux_composer_state "$target")
+    [ "$verdict" = empty ] && break
+    sleep 0.1; i=$((i + 1))
+  done
+  if [ "$verdict" != empty ]; then
+    FAILED=1
+    printf 'not ok - pi (%s): cleared test draft classified %s, expected empty\n' "$version" "$verdict" >&2
+  else
+    CHECKED=$((CHECKED + 1))
+    pass "pi ($version): a real unsubmitted draft stays pending and clearing restores empty"
   fi
 }
 

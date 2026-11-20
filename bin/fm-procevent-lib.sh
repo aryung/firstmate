@@ -341,6 +341,15 @@ fm_procevent_source_lock_acquire() {
   root=$(fm_procevent_claim_root)
   (umask 077; mkdir -p "$root") || return 1
   [ -d "$root" ] && [ ! -L "$root" ] || return 1
+  # Reconcile shares one in-process contention budget across all sources and
+  # pending deliveries. Other transactional callers keep their ordinary wait.
+  if [ -n "${FM_PROCEVENT_SOURCE_LOCK_DEADLINE:-}" ]; then
+    while ! fm_lock_try_acquire "$(fm_procevent_source_lock_path "$id")"; do
+      [ "$SECONDS" -lt "$FM_PROCEVENT_SOURCE_LOCK_DEADLINE" ] || return 1
+      sleep 0.1
+    done
+    return 0
+  fi
   fm_lock_acquire_wait "$(fm_procevent_source_lock_path "$id")"
 }
 

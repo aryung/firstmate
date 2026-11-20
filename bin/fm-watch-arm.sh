@@ -58,6 +58,9 @@
 # ordinary exit. A child still before that point when the deadline expires is
 # waited for, never killed mid-claim. A failed identity publication exits through
 # the child's trap instead of leaving a live child that cannot pass this gate.
+# Once started, the arm keeps checking its own child's beacon against the
+# same stall bound as an attached holder. It stops only its identity-matched
+# home watcher and reports a bounded failure if that watcher cannot retire.
 # Once attached, a stale beacon alone does not end the followed cycle: while that
 # holder is alive and the lock still names it under the same identity, the arm
 # keeps following it, as a started arm waits out a slow child, until the lock
@@ -894,6 +897,32 @@ while :; do
       else
         echo "watcher: started pid=$child (beacon fresh)"
       fi
+      while fm_pid_alive "$child"; do
+        age=$(fm_path_age "$BEAT")
+        if [ "$age" -ge "$STALL_BOUND" ] && attached_holder_live "$child"; then
+          stalled_pid=$child
+          stop_home_watcher || exit 1
+          if fm_pid_alive "$child"; then
+            cycle_log_append 1 none owned-holder-stalled-unretired none
+            print_watch_output "$child_out"
+            echo "watcher: FAILED - owned watcher pid=$stalled_pid stalled (beacon ${age}s); scoped TERM did not retire it"
+            # Preserve its output and lock evidence; never claim a safe stop
+            # or start another cycle while this child may still own the home.
+            exit 1
+          fi
+          wait "$child" 2>/dev/null || true
+          if watch_output_has_wake "$child_out"; then
+            owned_child_finished 0
+            exit $?
+          fi
+          cycle_log_append 1 none owned-holder-stalled none
+          print_watch_output "$child_out"
+          cleanup_child
+          echo "watcher: FAILED - owned watcher pid=$stalled_pid stalled (beacon ${age}s at or past hard bound ${STALL_BOUND}s)"
+          exit 1
+        fi
+        sleep "$ATTACH_POLL"
+      done
       wait "$child"
       rc=$?
       owned_child_finished "$rc"

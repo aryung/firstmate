@@ -921,6 +921,33 @@ Cursor is deliberately outside this cursor-anchored empty-composer matrix becaus
 
 `zellij action dump-screen --pane-id <id> --ansi` was verified at zellij 0.44.0 to preserve ANSI styling (real Claude Code rendered inside a zellij pane dumped `ESC[m` `❯` U+00A0 for its idle composer row), which is the capability the zellij composer classifier reads.
 
+### 2026-11-20 Pi 1.5.2 prefixed editor
+
+Verified on macOS with real Pi 1.5.2 in a private tmux server, without submitting a model prompt.
+The native Pi identity and complete separator pair remain required; only the first row's separately foreground-styled `>` cell is treated as the prompt.
+Tmux's foreground reset (`SGR 39`) and Herdr's full reset (`SGR 0`) are covered separately by the portable regression.
+An unprefixed literal `>` remains pending, and a missing, foreign or blocked identity cannot authorize an empty composer.
+
+Refresh command:
+
+```sh
+FM_COMPOSER_MATRIX_LIVE=1 bash tests/fm-composer-matrix-live-e2e.test.sh
+```
+
+Observed Pi output:
+
+```text
+ok - pi (1.5.2): real idle composer classifies empty
+ok - pi (1.5.2): the same idle pane read cursorless is not pending (verdict: empty)
+ok - pi (1.5.2): a real unsubmitted draft stays pending and clearing restores empty
+```
+
+The guard types its draft only into the disposable proven-empty Pi editor, never submits it, and clears only that draft afterward.
+The full matrix run remained nonzero because Claude 2.1.329, Codex 0.171.0 and Grok 1.0.89 stopped at folder-trust prompts; it is not evidence that those current versions passed.
+OpenCode 1.18.29 passed the idle and cursorless checks, while Kimi, Muse and Zellij were absent.
+No trust prompt was accepted or authentication changed by this verification.
+The existing `tests/fm-composer-lib.test.sh` suite also passed, including both reset forms and draft-preservation controls.
+
 ### 2026-10-14 opencode 1.19.0 de-emphasised mode/footer row in the left-bar composer
 
 Verified on 2026-10-14 on macOS arm64 against an installed opencode 1.19.0 running as a Firstmate worker in a tmux 3.6a pane, read through `fm_tmux_composer_state` (`bin/fm-tmux-lib.sh`) with the tmux capability descriptor (`styled=1`, `cursor=1`, `identity=1`, `rows=0`).
