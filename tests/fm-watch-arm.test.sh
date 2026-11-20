@@ -947,7 +947,7 @@ test_append_wakes_live_announced_watcher() {
 test_append_wakes_handling_successor() {
   local phase=$1 seq_state=${2:-intact} repeat=${3:-fresh}
   local dir home state fakebin predecessor successor generation watcher_pid pair sequence
-  local new_key=inbox:second new_payload='check: captain inbox note second' datebin real_date inherited_row
+  local new_key=inbox:second new_payload='check: captain inbox note second' datebin real_date inherited_row inherited_epoch
   dir=$(make_case "append-handling-$phase-$seq_state-$repeat")
   home="$dir/home"
   state="$dir/state"
@@ -990,10 +990,12 @@ test_append_wakes_handling_successor() {
     datebin="$dir/datebin"
     mkdir -p "$datebin"
     real_date=$(command -v date)
+    # Bash 3.2 does not expand ANSI-C tab patterns inside a here-document.
+    inherited_epoch=${inherited_row%%$'\t'*}
     cat > "$datebin/date" <<SH
 #!/usr/bin/env bash
 if [ "\${1:-}" = +%s ]; then
-  printf '%s\n' "${inherited_row%%$'\t'*}"
+  printf '%s\n' "$inherited_epoch"
 else
   exec "$real_date" "\$@"
 fi
@@ -1003,7 +1005,7 @@ SH
   PATH="${datebin:+$datebin:}$PATH" append_wake "$state" check "$new_key" "$new_payload"
   if [ "$repeat" = identical ]; then
     [ "$(head -n 1 "$state/.wake-queue")" = "$inherited_row" ] \
-      || fail "re-append was not byte-identical to the inherited row"
+      || fail "re-append was not byte-identical to the inherited row: expected [$inherited_row], got [$(head -n 1 "$state/.wake-queue")]"
   fi
   if [ "$phase" = before-ack ]; then
     FM_STATE_OVERRIDE="$state" "$DRAIN" --ack-through "$sequence" --recovery-generation "$generation"
@@ -1706,7 +1708,7 @@ test_reaper_stops_a_tracked_watcher() {
   out="$dir/watch.out"
   start_seed_watcher "$state" "$fakebin" "$out"
   printf '%s\n' "$state" > "$dir/registry"
-  ( FM_TEST_WATCHER_REGISTRY="$dir/registry"; fm_test_reap_watchers )
+  ( export FM_TEST_WATCHER_REGISTRY="$dir/registry"; fm_test_reap_watchers )
   wait_for_exit "$SEED_PID" 100 >/dev/null 2>&1 || true
   ! is_live_non_zombie "$SEED_PID" \
     || { kill -TERM "$SEED_PID" 2>/dev/null; fail "reaper left the tracked watcher pid $SEED_PID running"; }
@@ -1956,6 +1958,45 @@ EOF
   done
   pass "watch-arm: the OpenCode arm plugin decides with the shared supervision predicate"
 }
+
+test_started_arm_detects_its_own_stalled_child() {
+  local dir state fakebin out watcher i status real_sleep
+  real_sleep=$(command -v sleep)
+  dir=$(make_case owned-child-stalled)
+  state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/arm.out"
+  cat > "$fakebin/sleep" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = 41 ]; then : > "$FM_STATE_OVERRIDE/poll-ready"; fi
+exec "$FM_TEST_REAL_SLEEP" "$@"
+SH
+  chmod +x "$fakebin/sleep"
+  PATH="$fakebin:$PATH" FM_HOME="$dir" FM_STATE_OVERRIDE="$state" \
+    FM_TEST_REAL_SLEEP="$real_sleep" FM_POLL=41 FM_SIGNAL_GRACE=0 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_ARM_ATTACH_POLL=0.1 \
+    FM_ARM_CONFIRM_TIMEOUT=30 FM_GUARD_GRACE=60 FM_WATCHER_STALL_BOUND=10 \
+    "$WATCH_ARM" > "$out" 2>&1 &
+  ARM_PID=$!
+  i=0
+  while [ "$i" -lt 400 ]; do
+    [ -f "$state/poll-ready" ] && grep -q '^watcher: started ' "$out" && break
+    sleep 0.05; i=$((i + 1))
+  done
+  if [ ! -f "$state/poll-ready" ] || ! grep -q '^watcher: started ' "$out"; then
+    fail "owned watcher did not confirm and reach its observable sleep: $(cat "$out")"
+  fi
+  watcher=$(cat "$state/.watch.lock/pid")
+  perl -e 'utime time-20, time-20, $ARGV[0] or die $!' "$state/.last-watcher-beat"
+  wait_for_exit "$ARM_PID" 120
+  status=$?
+  # Always retire this fixture before a failing assertion.
+  kill -TERM "$watcher" "$ARM_PID" 2>/dev/null || true
+  [ "$status" -ne 124 ] || fail "started arm ignored its own stalled child beyond the hard bound"
+  [ "$status" -ne 0 ] || fail "started arm reported a stalled own child as success"
+  grep -q 'watcher: FAILED - owned watcher .* stalled' "$out" \
+    || fail "owned-child stall was not reported precisely: $(cat "$out")"
+  pass "a started arm continuously checks the health of its own child"
+}
+test_started_arm_detects_its_own_stalled_child
 
 test_append_wakes_handling_successor after-ack
 test_append_wakes_handling_successor before-ack

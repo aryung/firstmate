@@ -64,7 +64,10 @@
 #            when it says so, so a source that has ended stops being restarted.
 #            A task-owned source instead keeps its terminal round open and
 #            registered until its owner concludes it with `handled`.
-# reconcile  Idempotent liveness entry the watcher calls on its ordinary cycle:
+# reconcile  Shares a three-second source-lock contention budget across its
+#            cycle. A source whose lock remains unavailable is preserved and
+#            reported, never allowed to block other queued notifications.
+#            Idempotent liveness entry the watcher calls on its ordinary cycle:
 #            republish every durably captured result with no handled
 #            acknowledgement yet - regardless of any earlier publication, or,
 #            with config/procevent-publish-once, unless its identical wake is
@@ -1760,7 +1763,22 @@ stranded_leaderless_detail() {  # <source-id>
   printf '%s' "its runner died and its polling child may still be attached to the source's session, so reconcile preserves that claim and starts no replacement, and nothing automatic will touch that group. Verify whether anything is still polling $1; once that process group is empty, the next reconcile reclaims the source on its own."
 }
 
+# A busy source is not proof that its owner is dead. Preserve its lock and
+# registration, announce one episode, and let later reconciliation retry it.
+report_source_lock_unavailable() {
+  local id=$1 identity episode nonce
+  [ -f "$(source_file "$id")" ] || return 0
+  identity=$(fm_pr_file_identity "$(source_file "$id")" 2>/dev/null) || identity=
+  case "$identity" in ''|*[!0-9:]*) episode=unreadable ;; *) episode=${identity//:/-} ;; esac
+  nonce="$RANDOM$RANDOM"
+  announce_source_once "$REG/.$id.source-lock-unavailable" "$episode" \
+    "procevent:$id:source-lock-unavailable:$episode-$nonce" \
+    "check: process-event source $id could not acquire its source lock within the shared reconciliation budget; its owner, registration and pending results were preserved. Other notifications continue. Inspect this source's lock ownership before recovery; no polling or automatic lock deletion was attempted." \
+    "$episode $nonce" || true
+}
+
 cmd_reconcile() {
+  local FM_PROCEVENT_SOURCE_LOCK_DEADLINE=$((SECONDS + 3))
   local rec id published started=0 stopped=0 uncertain=0 failed=0 claim owner pid token identity claim_state stop_state task_pending
   local launch_identity launch_stamp launch_mark unconfirmed entry
   local -a launched=()
@@ -1779,7 +1797,12 @@ cmd_reconcile() {
     [ -e "$claim" ] || continue
     id=${claim##*/}; id=${id%.claim}
     fm_procevent_source_id_valid "$id" || continue
-    fm_procevent_source_lock_acquire "$id" || continue
+    if ! fm_procevent_source_lock_acquire "$id"; then
+      uncertain=$((uncertain + 1))
+      report_source_lock_unavailable "$id"
+      continue
+    fi
+    rm -f -- "$REG/.$id.source-lock-unavailable"
     if [ -f "$(source_file "$id")" ] && [ ! -L "$(source_file "$id")" ]; then
       fm_procevent_source_lock_release "$id"
       continue
@@ -1819,7 +1842,12 @@ cmd_reconcile() {
       [ -e "$rec" ] || continue
       id=${rec##*/}; id=${id%.source}
       fm_procevent_source_id_valid "$id" || continue
-      fm_procevent_source_lock_acquire "$id" || continue
+      if ! fm_procevent_source_lock_acquire "$id"; then
+        uncertain=$((uncertain + 1))
+        report_source_lock_unavailable "$id"
+        continue
+      fi
+      rm -f -- "$REG/.$id.source-lock-unavailable"
       if [ -f "$(source_file "$id")" ] && [ ! -L "$(source_file "$id")" ]; then
         fm_procevent_claim_state_locked "$id"
         claim_state=$?

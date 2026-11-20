@@ -84,6 +84,36 @@ pe_register() {  # <home> <adapter> <source-id> -- <argv>...
   pe "$home" register "$adapter" "$id" "$@"
 }
 new_home() { mkdir -p "$1/state"; }
+
+# Reconcile must not wait forever on one broken source's steal mutex. The
+# registration is real; neither its command nor another source may be stolen.
+test_reconcile_preserves_unreapable_source_without_blocking() {
+  local home="$TMP_ROOT/unreapable-source" lock out status preserved=0 announced=0
+  new_home "$home"
+  pe_register "$home" lavish unreapable-source -- /usr/bin/true >/dev/null
+  lock="$FM_PROCEVENT_CLAIM_ROOT/unreapable-source.lock"
+  ln -s "$lock.owner.absent" "$lock"
+  ln -s "$lock.steal.owner.absent" "$lock.steal"
+  # shellcheck source=bin/fm-timeout-lib.sh
+  . "$ROOT/bin/fm-timeout-lib.sh"
+  if out=$(fm_run_timed 8 env FM_HOME="$home" "$ROOT/bin/fm-procevent.sh" reconcile 2>&1); then
+    status=0
+  else
+    status=$?
+  fi
+  [ ! -L "$lock" ] || { [ ! -L "$lock.steal" ] || preserved=1; }
+  grep -q 'source-lock-unavailable' "$home/state/.wake-queue" 2>/dev/null && announced=1
+  # Release only this fixture's known broken links before assertions, so the
+  # generic cleanup cannot hang behind the intentionally broken old code.
+  rm -f "$lock" "$lock.steal"
+  pe "$home" retire unreapable-source >/dev/null
+  [ "$status" -ne 124 ] || fail "one dangling steal mutex blocked the complete reconcile cycle"
+  assert_contains "$out" 'uncertain=1' "unreapable source must remain explicitly uncertain"
+  [ "$preserved" = 1 ] || fail "reconcile removed an unowned lock without a safe election"
+  [ "$announced" = 1 ] || fail "reconcile did not report the exact source-lock blocker"
+  pass "reconcile reports and preserves an unreapable source without blocking the cycle"
+}
+test_reconcile_preserves_unreapable_source_without_blocking
 # A worker-owned board can only be armed for a task whose endpoint metadata the
 # runner can ring, so every fixture worker needs the same durable record a real
 # spawn leaves behind.

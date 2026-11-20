@@ -80,8 +80,10 @@
 #   left-bar   - opencode: rows prefixed by a heavy left bar `┃` with no
 #                closing border, holding the idle hint, blank rows, and a
 #                mode/model footer line.
-#   separated  - pi: content rows between two solid horizontal `─` rules, no
-#                glyph and no side border. Provable only with a live agent
+#   separated  - pi: content rows between two solid horizontal `─` rules,
+#                without side borders. A separately foreground-styled > cell
+#                in the first row is Pi's prompt, not a draft; an unprefixed
+#                literal > is still input. Provable only with a live agent
 #                identity reporting an idle/done pi (herdr `agent
 #                get`; the tmux foreground-process probe), because a blank
 #                region between two transcript rules is otherwise exactly the
@@ -2585,13 +2587,24 @@ fm_composer_queued_enter_verdict() {  # <composer-state> <busy|idle|unknown>
   fi
 }
 
-_fm_composer_classify_pi_rows() {  # <screen> <styled>
-  local screen=$1 styled=$2 row raw content
+_fm_composer_classify_pi_rows() {  # <screen> <styled> [native-agent]
+  local screen=$1 styled=$2 agent=${3:-} row raw content
+  # Pi's prefixed editor paints > as a separate foreground-styled cell and
+  # resets it before the input. Only strip that cell in the first row of a
+  # proven native Pi container. Plain/legacy literal > drafts stay pending.
+  local prompt_re=$'^[ \t]*(\033\\[[0-9;]*m)*\033\\[(3[0-7]|9[0-7]|38;[0-9;]+)m>\033\\[(0|39)m '
   row=$((FM_COMPOSER_SCAN_PI_OPEN + 1))
   while [ "$row" -lt "$FM_COMPOSER_SCAN_PI_CLOSE" ]; do
     raw=$(_fm_composer_screen_row "$row" "$screen")
     content=$(_fm_composer_row_content "$raw" "$styled")
     fm_composer_normalize_trim_var content
+    if [ "$agent" = pi ] && [ "$styled" = 1 ] \
+      && [ "$row" -eq "$((FM_COMPOSER_SCAN_PI_OPEN + 1))" ] \
+      && [[ "$raw" =~ $prompt_re ]]; then
+      case "$content" in
+        '>'|'> '*) content=${content#>}; fm_composer_normalize_trim_var content ;;
+      esac
+    fi
     if [ -n "$content" ]; then
       printf 'pending'
       return 0
@@ -2660,7 +2673,7 @@ _fm_composer_pi_verdict() {  # <screen> <styled> <has_identity> <identity>
     printf 'unknown'
     return 0
   fi
-  state=$(_fm_composer_classify_pi_rows "$screen" "$styled")
+  state=$(_fm_composer_classify_pi_rows "$screen" "$styled" "$agent")
   if [ "$state" = pending ]; then
     printf 'pending'
     return 0
