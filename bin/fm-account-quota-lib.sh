@@ -9,7 +9,9 @@
 # The one read of every declared entry, in file order, that both the report
 # below and bin/fm-dispatch-resolve.sh consume, so no second measurement path
 # exists. Prints one JSON object per line, {account, root, snapshot} for a read
-# that returned a valid snapshot or {account, root, error} for one that did not.
+# that returned a valid snapshot or {account, root, error} for one that did not;
+# a row the Keychain-aware read below could not answer, or answered only from
+# cache, also carries `unbound`, the reason.
 # Returns 0 on success, 3 (nothing printed) when quota-axi is not installed,
 # and 2, with one error, for a missing jq, an absent list, or a list that
 # bin/fm-worker-account-lib.sh refuses.
@@ -21,8 +23,8 @@
 # directory, or ~/.claude or ~/.codex for `ordinary`. --profile-only reads only
 # that root's credential file (no Keychain, refresh, fallback, or cache), so
 # each row is that account's own quota and never the ambient account's; a root
-# quota-axi cannot read there, such as an `ordinary` Claude login kept in the
-# macOS Keychain, is reported unmeasured. QUOTA_AXI_SNAPSHOT is removed from
+# quota-axi cannot read there is reported unmeasured, except as the Claude
+# Keychain paragraph below describes. QUOTA_AXI_SNAPSHOT is removed from
 # each read so a fixture for one account cannot answer for all. quota-axi exits
 # nonzero when it cannot measure a provider, for example when the vendor
 # rate-limits the quota endpoint, yet still prints a valid snapshot naming that
@@ -79,8 +81,8 @@
 #   where `-` means the snapshot gave no finite time. confidence is the
 #   runway's projectionConfidence, the default TOON's confidence column.
 #   Uncertainty names a failed or invalid read, quota-axi's own unknown or
-#   rate-limited state and reason, a missing <harness> row, or no applicable
-#   scope. A missing quota-axi prints `error: quota-axi not installed` in the
+#   rate-limited state and reason, a missing <harness> row, no applicable
+#   scope, or why the Keychain-aware read left the entry unbound. A missing quota-axi prints `error: quota-axi not installed` in the
 #   block. Readings return 0. Returns 2, with one error, for a missing jq, an
 #   absent list, or a list that bin/fm-worker-account-lib.sh refuses, which is
 #   actionable, never selected around.
