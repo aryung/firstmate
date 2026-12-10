@@ -14,7 +14,10 @@
 #   3. The launch carries the brief via --prompt-interactive with --model,
 #      --effort, and --dangerously-skip-permissions; a requested model a
 #      reachable `agy models` omits refuses loudly instead of wedging a pane,
-#      while a hung or unreachable listing is cut off and never blocks.
+#      while a hung or unreachable listing is cut off and never blocks. An
+#      explicit effort that conflicts with the model id's level suffix also
+#      refuses before any pane, because the interactive mode silently runs a
+#      different level instead of failing.
 #   4. A fresh worktree would park agy on its folder-trust dialog, so the spawn
 #      pre-registers the worktree in agy's own trustedWorkspaces store through
 #      bin/fm-agy-trust.sh (scope-refused for anything but a linked worktree
@@ -576,6 +579,7 @@ if [ "${1:-}" = models ]; then
   printf 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n'
   printf 'gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n'
   printf 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n'
+  printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
   exit 0
 fi
 echo "fake agy must never execute" >&2
@@ -676,20 +680,58 @@ test_agy_launch_carries_the_brief_with_model_effort_and_autonomy() {
   pass "fm-spawn: agy launch carries brief, model, effort, and autonomy with cleared markers"
 }
 
-test_agy_effort_xhigh_is_recorded_but_omitted() {
+test_agy_effort_matching_an_xhigh_model_suffix_is_recorded_but_omitted() {
   local id rec out rc launch meta
   id="agy-xhigh-z2-$$"
   rec=$(make_agy_spawn_case xhigh "$id")
   read_agy_spawn_record "$rec"
   out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
-    --model gemini-3.8-flash-low --effort xhigh)
+    --model gemini-4-hydrogen-xhigh --effort xhigh)
   rc=$?
-  expect_code 0 "$rc" "agy spawn with an unsupported effort should still succeed"
+  expect_code 0 "$rc" "agy spawn whose effort matches its model suffix should succeed"
   launch=$(cat "$CASE_DIR/launch.log")
-  assert_not_contains "$launch" "--effort" "agy launch passed a known-bad effort value"
+  assert_contains "$launch" "--model 'gemini-4-hydrogen-xhigh'" "agy launch did not carry the xhigh model"
+  assert_not_contains "$launch" "--effort" "agy launch passed an effort outside the pass-through set"
   meta="$HOME_DIR/state/$id.meta"
-  assert_grep 'effort=xhigh' "$meta" "agy meta did not retain the unsupported effort axis"
-  pass "fm-spawn: agy omits xhigh from the launch but records it in task metadata"
+  assert_grep 'effort=xhigh' "$meta" "agy meta did not retain the effort axis"
+  pass "fm-spawn: agy launches an xhigh-suffixed model with matching xhigh effort carried by the model id"
+}
+
+# agy's interactive mode answers a --effort that differs from the model id's
+# level suffix by silently running a different level (Hydrogen xhigh + high ran
+# Hydrogen Medium), so a conflicting pair must refuse before any pane exists.
+test_agy_effort_conflicting_with_the_model_suffix_refuses_before_pane_creation() {
+  local id rec out rc pair model effort n=0
+  for pair in gemini-4-hydrogen-xhigh:high gemini-3.8-flash-high:medium gemini-3.8-flash-low:xhigh gemini-3.8-flash-medium:max; do
+    n=$((n + 1))
+    model=${pair%%:*} effort=${pair#*:}
+    id="agy-conflict-z15-$n-$$"
+    rec=$(make_agy_spawn_case "conflict$n" "$id")
+    read_agy_spawn_record "$rec"
+    rc=0
+    out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+      --model "$model" --effort "$effort") || rc=$?
+    [ "$rc" -ne 0 ] || fail "agy $model with --effort $effort should refuse the spawn"
+    assert_contains "$out" "conflicts with --effort $effort" "agy $model/$effort refusal lacked its concrete reason"
+    [ -s "$CASE_DIR/launch.log" ] && fail "agy $model/$effort created a launch command" || true
+    [ -e "$HOME_DIR/state/$id.meta" ] && fail "agy $model/$effort wrote a task record" || true
+  done
+  pass "fm-spawn: an agy effort that conflicts with the model's level suffix refuses before pane creation"
+}
+
+test_agy_default_effort_with_a_suffixed_model_launches_without_effort() {
+  local id rec out rc launch
+  id="agy-defeffort-z16-$$"
+  rec=$(make_agy_spawn_case defeffort "$id")
+  read_agy_spawn_record "$rec"
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+    --model gemini-3.8-flash-high)
+  rc=$?
+  expect_code 0 "$rc" "agy spawn with a suffixed model and no effort should succeed"
+  launch=$(cat "$CASE_DIR/launch.log")
+  assert_contains "$launch" "--model 'gemini-3.8-flash-high'" "agy launch did not carry the requested model"
+  assert_not_contains "$launch" "--effort" "agy launch invented an effort the caller did not request"
+  pass "fm-spawn: agy with a suffixed model and no effort lets the model id carry the level"
 }
 
 test_agy_unlisted_model_refuses_before_pane_creation() {
@@ -954,7 +996,9 @@ test_herdr_shell_first_with_live_registry_stays_live
 test_herdr_lone_unregistered_pane_is_agent_free
 test_herdr_malformed_and_failed_reads_stay_unknown
 test_agy_launch_carries_the_brief_with_model_effort_and_autonomy
-test_agy_effort_xhigh_is_recorded_but_omitted
+test_agy_effort_matching_an_xhigh_model_suffix_is_recorded_but_omitted
+test_agy_effort_conflicting_with_the_model_suffix_refuses_before_pane_creation
+test_agy_default_effort_with_a_suffixed_model_launches_without_effort
 test_agy_unlisted_model_refuses_before_pane_creation
 test_agy_unreachable_listing_launches_unvalidated
 test_agy_hung_listing_is_cut_off_and_launches
