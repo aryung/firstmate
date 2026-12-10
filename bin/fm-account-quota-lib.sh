@@ -29,6 +29,36 @@
 # state; such a snapshot is kept, so the account is reported unmeasured with the
 # vendor's own reason rather than as an unreadable root.
 #
+# A Claude login kept in the macOS Keychain has no credential file, so its
+# --profile-only row is marked notSetUp. When harness is claude and at least
+# one bindable entry's row is notSetUp, fm_account_quota_measure makes one more
+# read for every declared directory at once:
+#   env -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR \
+#     -u CLAUDE_CODE_OAUTH_TOKEN -u QUOTA_AXI_CLAUDE_SWAP -u QUOTA_AXI_SNAPSHOT \
+#     QUOTA_AXI_CLAUDE_PROFILES=<declared directories joined by ':'> \
+#     quota-axi --provider claude --full --json --no-credential-refresh
+# quota-axi reports one lane per profile there (the default profile, which is
+# `ordinary`, plus each listed directory), each read only from its own store,
+# and --full names each lane's accountLocator. A notSetUp entry takes the one
+# lane whose locator selects it: for `ordinary`, the lane whose keychainService
+# is the unsuffixed `Claude Code-credentials` item (or, where quota-axi reports
+# no keychainService, the lane at ~/.claude); for a directory, the lane whose
+# path equals the entry and whose keychainService is not that default item.
+# When no declared directory can be listed, such as a list holding only
+# `ordinary`, the read drops QUOTA_AXI_CLAUDE_PROFILES and --full instead: with
+# every profile selector and token unset, the one profile quota-axi reads is the
+# default one, which is how `ordinary` launches, so `ordinary` takes that read's
+# single claude row. An entry that no lane, or more than one lane, claims keeps
+# its notSetUp row plus an uncertainty line saying why, and is never answered
+# from another lane or the ambient account. A directory containing ':' cannot
+# be listed and stays unmeasured with that reason. Entries --profile-only
+# already measured keep that reading. The read never passes
+# --allow-keychain-prompt, so it opens a Keychain item only under the grant
+# quota-axi recorded when the operator once approved that item with
+# `quota-axi --allow-keychain-prompt`; an item without that grant reports
+# quota-axi's own keychain-access reason instead of prompting. A lane served
+# stale from quota-axi's cache adds an uncertainty line saying so.
+#
 # Each entry binds to its own snapshot's <harness> row and to the scopes that
 # bound <model>: all_models/all_products plus model:<id> and product:<id> for
 # the bare id. This prints facts only; it never judges eligibility or picks an
@@ -87,6 +117,7 @@ fm_account_quota_measure() {
   }
 
   # Every entry becomes {account, root, snapshot} or {account, root, error}.
+  : > "$work/accounts.jsonl"
   while IFS= read -r entry; do
     root=$entry
     [ "$entry" != ordinary ] || root="${HOME:?HOME is required to measure the ordinary account}/.$harness"
@@ -101,12 +132,76 @@ fm_account_quota_measure() {
       jq -cn --arg account "$entry" --arg root "$root" --arg error "$error" '{account: $account, root: $root, error: $error}'
     else
       jq -c --arg account "$entry" --arg root "$root" '{account: $account, root: $root, snapshot: .}' "$work/snapshot.json"
-    fi || {
+    fi >> "$work/accounts.jsonl" || {
       printf 'error: cannot record the quota reading for %s\n' "$entry" >&2
       rc=2
       break
     }
   done <<< "$listed"
+
+  # A Claude entry whose credential file is absent (notSetUp) may still be
+  # signed in through the macOS Keychain, which --profile-only never opens.
+  if [ "$rc" -eq 0 ] && [ "$harness" = claude ]; then
+    local jq_not_set_up profiles mode shared_error
+    local -a read_args
+    jq_not_set_up='def not_set_up:
+      .snapshot and ([.snapshot.providers[]? | select(.provider == "claude")] | first | .notSetUp == true);'
+    if [ -n "$(jq -r "$jq_not_set_up"' select(not_set_up and (.account == "ordinary" or ((.account | contains(":")) | not))) | .account' "$work/accounts.jsonl")" ]; then
+      profiles=
+      while IFS= read -r entry; do
+        case "$entry" in
+          /*:*) ;;
+          /*) profiles="${profiles:+$profiles:}$entry" ;;
+        esac
+      done <<< "$listed"
+      if [ -n "$profiles" ]; then
+        mode=profiles
+        read_args=(env -u QUOTA_AXI_SNAPSHOT -u QUOTA_AXI_CLAUDE_SWAP \
+          -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR -u CLAUDE_CODE_OAUTH_TOKEN \
+          QUOTA_AXI_CLAUDE_PROFILES="$profiles" \
+          quota-axi --provider claude --full --json --no-credential-refresh)
+      else
+        mode=default
+        read_args=(env -u QUOTA_AXI_SNAPSHOT -u QUOTA_AXI_CLAUDE_SWAP \
+          -u QUOTA_AXI_CLAUDE_PROFILES -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR -u CLAUDE_CODE_OAUTH_TOKEN \
+          quota-axi --provider claude --json --no-credential-refresh)
+      fi
+      shared_error=
+      fm_run_timed "$seconds" "${read_args[@]}" > "$work/shared.json" 2>/dev/null </dev/null || true
+      if ! fm_quota_json_valid < "$work/shared.json"; then
+        shared_error="the Keychain-aware quota-axi read returned no valid snapshot"
+        printf '{"providers": []}\n' > "$work/shared.json"
+      fi
+      if jq -c --slurpfile shared "$work/shared.json" --arg error "$shared_error" --arg mode "$mode" \
+        --arg home "${HOME:-}" "$jq_not_set_up"'
+        [$shared[0].providers[]? | select(.provider == "claude")] as $rows |
+        [$rows[] | select((.accountLocator | type) == "object" and .accountLocator.kind == "config-dir")] as $lanes |
+        ([$lanes[].accountLocator.keychainService | strings] | length > 0) as $keychains |
+        def claimed($e):
+          if $mode == "default" then (if $e == "ordinary" then $rows else [] end)
+          elif $e == "ordinary" then
+            [$lanes[] | select(if $keychains then .accountLocator.keychainService == "Claude Code-credentials"
+              else .accountLocator.path == ($home + "/.claude") end)]
+          else [$lanes[] | select(.accountLocator.path == $e and .accountLocator.keychainService != "Claude Code-credentials")] end;
+        if not_set_up then
+          .account as $e | claimed($e) as $claimed |
+          if ($e | startswith("/")) and ($e | contains(":")) then
+            .unbound = "a path containing : cannot be named in QUOTA_AXI_CLAUDE_PROFILES"
+          elif $error != "" then .unbound = $error
+          elif ($claimed | length) == 1 then .snapshot = {providers: $claimed}
+          elif ($claimed | length) > 1 then .unbound = "\($claimed | length) Keychain-aware lanes claim this account, so none is used"
+          else .unbound = "no Keychain-aware lane is located at this account" end
+        else . end
+      ' "$work/accounts.jsonl" > "$work/bound.jsonl" && mv "$work/bound.jsonl" "$work/accounts.jsonl"; then
+        :
+      else
+        printf 'error: cannot bind the Keychain-aware quota reading\n' >&2
+        rc=2
+      fi
+    fi
+  fi
+
+  [ "$rc" -ne 0 ] || cat "$work/accounts.jsonl"
   rm -rf "$work"
   return "$rc"
 }
@@ -146,6 +241,7 @@ fm_account_quota_report() {
         if $row == null then "\($head)  uncertainty: no \($provider) quota row"
         else
           applicable($row) as $rows |
+          (if $row.state.stale == true then "\($head)  uncertainty: stale reading served from the quota-axi cache" else empty end),
           (if (["known", "partial"] | index($row.quotaSemantics.status)) == null then
             "\($head)  uncertainty: quota \(show($row.quotaSemantics.status))\(if $row.state.status then " (\($row.state.status | flat): \(show($row.state.error)))" else "" end)"
            else empty end),
@@ -155,7 +251,8 @@ fm_account_quota_report() {
                then "  usableRunwaySeconds=\(show(.runway.usableRunwaySeconds))" else "" end)
             + ((.runway.projectionConfidence // .confidence) as $c | if $c then "  confidence=\($c | flat)" else "" end))
         end
-      end)
+      end,
+      (if .unbound then "\($head)  uncertainty: \(.unbound | flat)" else empty end))
   ' "$work" || {
     printf 'error: cannot format the quota readings\n' >&2
     rc=2

@@ -22,6 +22,13 @@ new_case() {
   mkdir -p "$HOME_DIR/config" "$FAKEBIN" "$CASE/user-home"
   cat > "$FAKEBIN/quota-axi" <<SH
 #!/usr/bin/env bash
+if [ -z "\${CLAUDE_CONFIG_DIR+x}" ]; then
+  printf 'unset %s %s %s\n' "\${QUOTA_AXI_SNAPSHOT-unset}" "\${QUOTA_AXI_CLAUDE_PROFILES-unset}" "\$*" >> '$CASE/reads'
+  [ -f '$CASE/shared.json' ] || exit 1
+  cat '$CASE/shared.json'
+  [ ! -f '$CASE/shared-exit-1' ] || exit 1
+  exit 0
+fi
 printf '%s %s %s\n' "\${CLAUDE_CONFIG_DIR-unset}" "\${QUOTA_AXI_SNAPSHOT-unset}" "\$*" >> '$CASE/reads'
 [ ! -f "\$CLAUDE_CONFIG_DIR/sleep" ] || sleep "\$(cat "\$CLAUDE_CONFIG_DIR/sleep")"
 [ -f "\$CLAUDE_CONFIG_DIR/quota.json" ] || exit 1
@@ -201,6 +208,117 @@ test_absent_or_malformed_lists_refuse() {
   pass "an absent or malformed list refuses before any quota read"
 }
 
+# not_set_up_account <dir>: a root whose profile-only read finds no credential file.
+not_set_up_account() {
+  mkdir -p "$1"
+  jq -n '{
+    schemaVersion: 5,
+    providers: [{
+      provider: "claude",
+      notSetUp: true,
+      state: {status: "unavailable", error: "Claude profile credentials missing"},
+      quotaSemantics: {status: "unknown", effectiveAvailability: []}
+    }]
+  }' > "$1/quota.json"
+  : > "$1/exit-1"
+}
+
+# keychain_lane <account-key> <path> <keychain-service> <pct> <sp> [stale]
+keychain_lane() {
+  local key=$1 path=$2 svc=$3 pct=$4 sp=$5 stale=${6:-false}
+  jq -n --arg key "$key" --arg path "$path" --arg svc "$svc" \
+    --argjson pct "$pct" --argjson sp "$sp" --argjson stale "$stale" '{
+    provider: "claude",
+    accountKey: $key,
+    accountLocator: {kind: "config-dir", path: $path, keychainService: $svc},
+    state: ({status: (if $stale then "stale" else "fresh" end), stale: $stale}),
+    quotaSemantics: {
+      status: "known",
+      effectiveAvailability: [{
+        scope: "all_models", status: "known", effectivePercentRemaining: $pct,
+        runway: {status: "through_reset"}, selection: {spendPriority: $sp}
+      }]
+    }
+  }'
+}
+
+test_keychain_accounts_bind_by_account_locator() {
+  local out rc
+  new_case keychain-bind
+  not_set_up_account "$CASE/user-home/.claude"
+  not_set_up_account "$CASE/work"
+  account "$CASE/file-acct" 88 0.9
+  jq -s '{schemaVersion: 6, providers: .}' \
+    <(keychain_lane "profile:ord" "$CASE/user-home/.claude" "Claude Code-credentials" 40 0.2) \
+    <(keychain_lane "profile:work" "$CASE/work" "Claude Code-credentials-1234abcd" 75 0.6) \
+    > "$CASE/shared.json"
+  printf 'ordinary\n%s\n%s\n' "$CASE/work" "$CASE/file-acct" > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool); rc=$?
+  expect_code 0 "$rc" "Keychain-aware bind should succeed: $out"
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  scope=all_models  status=known  remaining=40%  spendPriority=0.2" \
+    "ordinary should bind to the unsuffixed default Keychain item"
+  assert_contains "$out" "row: $CASE/work  root=$CASE/work  scope=all_models  status=known  remaining=75%  spendPriority=0.6" \
+    "a directory entry should bind to its matching accountLocator lane"
+  assert_contains "$out" "row: $CASE/file-acct  root=$CASE/file-acct  scope=all_models  status=known  remaining=88%  spendPriority=0.9" \
+    "an account already measured by --profile-only should keep its own reading"
+  assert_grep "unset unset $CASE/work:$CASE/file-acct --provider claude --full --json --no-credential-refresh" "$CASE/reads" \
+    "shared read should list non-colon directories with --no-credential-refresh"
+  assert_no_choice "$out"
+  pass "Keychain-held Claude accounts bind unambiguously by accountLocator"
+}
+
+test_ordinary_only_keychain_uses_default_read() {
+  local out rc
+  new_case keychain-ordinary
+  not_set_up_account "$CASE/user-home/.claude"
+  jq -s '{schemaVersion: 5, providers: .}' \
+    <(keychain_lane "profile:ord" "$CASE/user-home/.claude" "Claude Code-credentials" 65 0.4) \
+    > "$CASE/shared.json"
+  printf 'ordinary\n' > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool); rc=$?
+  expect_code 0 "$rc" "ordinary-only Keychain read should succeed: $out"
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  scope=all_models  status=known  remaining=65%  spendPriority=0.4" \
+    "ordinary-only list should bind to the default profile read"
+  assert_grep "unset unset unset --provider claude --json --no-credential-refresh" "$CASE/reads" \
+    "ordinary-only list should not set QUOTA_AXI_CLAUDE_PROFILES or pass --full"
+  pass "an ordinary-only Keychain list measures via the default profile read"
+}
+
+test_keychain_isolation_and_uncertainty() {
+  local out rc
+  new_case keychain-iso
+  not_set_up_account "$CASE/unclaimed"
+  not_set_up_account "$CASE/ambiguous"
+  not_set_up_account "$CASE/stale"
+  not_set_up_account "$CASE/odd:dir"
+  jq -s '{schemaVersion: 6, providers: .}' \
+    <(keychain_lane "profile:amb1" "$CASE/ambiguous" "Claude Code-credentials-1111" 90 0.9) \
+    <(keychain_lane "profile:amb2" "$CASE/ambiguous" "Claude Code-credentials-2222" 10 0.1) \
+    <(keychain_lane "profile:stale" "$CASE/stale" "Claude Code-credentials-3333" 55 0.5 true) \
+    > "$CASE/shared.json"
+  printf '%s\n%s\n%s\n%s\n' "$CASE/unclaimed" "$CASE/ambiguous" "$CASE/stale" "$CASE/odd:dir" > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool); rc=$?
+  expect_code 0 "$rc" "isolation cases should still exit 0: $out"
+  assert_contains "$out" "row: $CASE/unclaimed  root=$CASE/unclaimed  uncertainty: no Keychain-aware lane is located at this account" \
+    "an unclaimed account must stay unmeasured"
+  assert_contains "$out" "row: $CASE/ambiguous  root=$CASE/ambiguous  uncertainty: 2 Keychain-aware lanes claim this account, so none is used" \
+    "an ambiguously claimed account must stay unmeasured"
+  assert_contains "$out" "row: $CASE/stale  root=$CASE/stale  uncertainty: stale reading served from the quota-axi cache" \
+    "a stale bound lane must disclose uncertainty"
+  assert_contains "$out" "row: $CASE/odd:dir  root=$CASE/odd:dir  uncertainty: a path containing : cannot be named in QUOTA_AXI_CLAUDE_PROFILES" \
+    "a colon path must report that it cannot be listed"
+
+  # A failed shared read reports the shared-read failure while keeping the colon reason.
+  rm -f "$CASE/shared.json"
+  out=$(run_tool); rc=$?
+  expect_code 0 "$rc" "failed shared read should still exit 0: $out"
+  assert_contains "$out" "row: $CASE/unclaimed  root=$CASE/unclaimed  uncertainty: the Keychain-aware quota-axi read returned no valid snapshot" \
+    "a failed shared read should report the shared read error"
+  assert_contains "$out" "row: $CASE/odd:dir  root=$CASE/odd:dir  uncertainty: a path containing : cannot be named in QUOTA_AXI_CLAUDE_PROFILES" \
+    "a colon path keeps its own reason even when the shared read fails"
+  pass "Keychain isolation, ambiguity, colon paths, stale lanes, and shared failures are handled"
+}
+
 test_two_accounts_print_their_own_rows
 test_the_model_scope_is_printed
 test_exhausted_and_unreadable_accounts_print_facts
@@ -209,5 +327,8 @@ test_projected_runway_prints_its_seconds
 test_a_rate_limited_account_names_the_vendor_reason
 test_ordinary_is_measured_from_the_default_root
 test_absent_or_malformed_lists_refuse
+test_keychain_accounts_bind_by_account_locator
+test_ordinary_only_keychain_uses_default_read
+test_keychain_isolation_and_uncertainty
 
 echo "# all fm-claude-account-quota tests passed"
