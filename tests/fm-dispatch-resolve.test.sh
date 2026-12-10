@@ -185,6 +185,11 @@ printf '%s\n' "$*" >> "${QUOTA_AXI_CALLS:?}"
 # root's own quota.json, the way the real --profile-only read answers from that
 # root's credential file; a root with no file cannot be read.
 case "$*" in
+  *--no-credential-refresh*)
+    [ -f "$HOME/keychain.json" ] || exit 1
+    cat "$HOME/keychain.json"
+    exit 0
+    ;;
   *--profile-only*)
     case "$*" in *"--provider codex"*) root=${CODEX_HOME:-} ;; *) root=${CLAUDE_CONFIG_DIR:-} ;; esac
     printf '%s %s\n' "$root" "$*" >> "${QUOTA_AXI_ROOT_CALLS:?}"
@@ -2205,13 +2210,20 @@ pass "each declared account is measured once through the per-account read"
 run_accounts true
 cp "$BASE_RULES" "$RULES"
 write_response "$RESPONSE" rule_1 0.9
-sed -i 's/"rule_1": 0.01/"rule_1": 0.96/; s/"rule_4": 0.96/"rule_4": 0.01/' "$RESPONSE"
+jq '.answers.rule.probabilities |= (.rule_1 = 0.96 | .rule_4 = 0.01)' "$RESPONSE" > "$RESPONSE.tmp" && mv "$RESPONSE.tmp" "$RESPONSE"
 acct_quota "$ACCT_HOME/.claude" claude 40 0.2 through_reset 15
 acct_quota "$SECOND_CLAUDE" claude 90 1.0 through_reset 60
 QUOTA_AXI_FIXTURE="$QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
 expect_code 0 "$code" "rule floor with declared accounts exits 0"
 assert_contains "$out" "  profile: --harness 'claude' --model 'fable' --effort 'xhigh' --account '$SECOND_CLAUDE'" \
   "the rule floor is met by the second account, so the rule is kept and names that account"
+acct_quota "$ACCT_HOME/.claude" claude 40 1.5 through_reset 15
+QUOTA_AXI_FIXTURE="$QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+assert_contains "$out" "  profile: --harness 'claude' --model 'fable' --effort 'xhigh' --account '$SECOND_CLAUDE'" \
+  "an account below the rule floor never wins, even with the higher spendPriority"
+printf '%s\n' "$out" | grep "account=ordinary" | grep -q 'not eligible: rule floor model:fable below 20%' ||
+  fail "the account below the rule floor is not eligible under that rule"
+acct_quota "$ACCT_HOME/.claude" claude 40 0.2 through_reset 15
 acct_quota "$SECOND_CLAUDE" claude 90 1.0 through_reset 12
 QUOTA_AXI_FIXTURE="$QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
 assert_contains "$out" 'fall through to default' "every account below the rule floor falls through to default"
@@ -2219,6 +2231,25 @@ assert_contains "$out" "  profile: --harness 'claude' --model 'opus' --account '
 assert_not_contains "$out" "'fable'" "the rule's fable profile is not offered once its floor fails on every account"
 rm -f "$HOME_DIR/config/claude-accounts"
 pass "a rule-level floor on a declared-account runner is judged on every declared account"
+
+# A Keychain lane served stale from quota-axi's cache is never ranked.
+cp "$ACCT_RULES" "$RULES"
+printf 'ordinary\n' > "$HOME_DIR/config/claude-accounts"
+run_accounts true
+jq -n '{schemaVersion: 5, providers: [{provider: "claude", notSetUp: true,
+  quotaSemantics: {status: "unknown", effectiveAvailability: []}}]}' > "$ACCT_HOME/.claude/quota.json"
+jq -n --arg path "$ACCT_HOME/.claude" '{schemaVersion: 5, providers: [{provider: "claude",
+  accountLocator: {kind: "config-dir", path: $path, keychainService: "Claude Code-credentials"},
+  state: {status: "stale", stale: true},
+  quotaSemantics: {status: "known", effectiveAvailability: [{scope: "all_models", status: "known",
+    effectivePercentRemaining: 90, runway: {status: "through_reset"}, selection: {spendPriority: 5}}]}}]}' \
+  > "$ACCT_HOME/keychain.json"
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+assert_contains "$out" "  profile: --harness 'codex' --model 'gpt-5.6-sol'" "a stale reading does not outrank a measured candidate"
+printf '%s\n' "$out" | grep "account=ordinary" | grep -q -- '-> eligible, unranked: .*stale reading served from the quota-axi cache' ||
+  fail "the stale account is eligible and unranked with its staleness disclosed"
+rm -f "$ACCT_HOME/keychain.json" "$HOME_DIR/config/claude-accounts"
+pass "a stale Keychain reading is disclosed and never ranked"
 
 # The Codex list expands the same way, bound to each CODEX_HOME's own reading.
 cp "$ACCT_RULES" "$RULES"

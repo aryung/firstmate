@@ -6,7 +6,9 @@
 #   fm-claude-account-quota.sh [--model <model>]
 #
 # Each entry is read with CLAUDE_CONFIG_DIR=<root> quota-axi --provider claude
-# --profile-only --json, `ordinary` meaning ~/.claude. Prints a
+# --profile-only --json, `ordinary` meaning ~/.claude, with one further
+# Keychain-aware read for entries whose credential file is missing or stale; a
+# Keychain item needs a one-time `quota-axi --allow-keychain-prompt`. Prints a
 # `claude-account-quota:` block of facts and never picks an account.
 # bin/fm-account-quota-lib.sh owns the read, the output rows, and the exit
 # codes; bin/fm-codex-account-quota.sh is the Codex counterpart.

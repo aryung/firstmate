@@ -787,7 +787,16 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
   def expand($c):
     if ($accts[0][$c.harness] // null) != null then ($accts[0][$c.harness].entries[] | $c + {account: .account})
     else $c end;
-  def evaluate_all($use): [$use[] | expand(.) | evaluate(.)];
+  # A rule floor also holds each declared account to its own reading, so one
+  # account clearing it never carries a sibling that does not.
+  def under_rule_floor($f):
+    if $f == null or .profile.account == null or .provider != $f.provider or (.eligible | not) then .
+    else floor_state($f; .profile; $f.provider; "") as $state |
+      if $state == "below" then del(.unranked, .unknown) + {eligible: false, reason: "rule floor \($f.scope) below \($f.min_percent)%"}
+      elif $state == "unknown" and ((.unranked // false) | not) then . + {unranked: true, unknown: true, reason: "rule floor \($f.scope) is unverifiable: not rankable"}
+      else . end
+    end;
+  def evaluate_all($use; $f): [$use[] | expand(.) | evaluate(.) | under_rule_floor($f)];
   # A rule floor on a provider whose runner declares accounts holds when any
   # declared account clears it, is below when every one is, and is unverifiable
   # otherwise; any other provider is judged on the one snapshot.
@@ -832,6 +841,7 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
    elif $rule == null then profiles($cfg.default // null)
    else profiles($rule.use)
    end) as $answer_use |
+  ($rule.floor // null) as $answer_floor |
   (if $choice != "default" and $rule == null then {invalid: "rule \($choice) is not in the rules file"}
    elif $rule == null then {source: "default", use: profiles($cfg.default // null), note: "no rule matched"}
    elif ($rule.approval // "") == "captain" then {source: $choice, escalate: "rule requires the captain'"'"'s explicit approval before dispatch"}
@@ -850,14 +860,14 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
   as $ev |
   if $sel.invalid then $ev + {status: "error", reason: $sel.invalid}
   elif $fb.below and $fb.global then
-    $ev + {status: "ambiguous", reason: "confidence \($a.confidence) below floor \($floor)", candidates: evaluate_all($answer_use)}
+    $ev + {status: "ambiguous", reason: "confidence \($a.confidence) below floor \($floor)", candidates: evaluate_all($answer_use; $answer_floor)}
   elif $fb.below and ($fb.to | not) then
-    $ev + {status: "ambiguous", reason: "\($picked) probability \($a.probabilities[$picked]) below its floor \($picked_floor); \($fb.why)", candidates: evaluate_all($answer_use)}
+    $ev + {status: "ambiguous", reason: "\($picked) probability \($a.probabilities[$picked]) below its floor \($picked_floor); \($fb.why)", candidates: evaluate_all($answer_use; $answer_floor)}
   elif $sel.escalate then
-    $ev + {status: "escalate", reason: $sel.escalate, candidates: evaluate_all($answer_use)}
+    $ev + {status: "escalate", reason: $sel.escalate, candidates: evaluate_all($answer_use; $answer_floor)}
   elif ($sel.use | length) == 0 then $ev + {status: "escalate", reason: "no profiles configured for \($sel.source)", note: $sel.note, candidates: []}
   else
-    evaluate_all($sel.use) as $cands |
+    evaluate_all($sel.use; if $sel.source == "default" then null else $answer_floor end) as $cands |
     ([$cands[] | select(.provider == $cfg.preferred_provider)]) as $family |
     ([$family[] | select(.eligible)]) as $preferred |
     (if ($preferred | length) > 0 then $preferred else $cands end) as $pool |

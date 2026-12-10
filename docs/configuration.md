@@ -2000,6 +2000,9 @@ A home keeps either the list or `config/claude-account`, never both; with both p
 
 While the list is present, every Claude ship or scout spawn must name one declared entry with `--account <entry>`.
 Firstmate chooses that entry at dispatch intake, and [`bin/fm-claude-account-quota.sh`](../bin/fm-claude-account-quota.sh) measures each entry by running `quota-axi --provider claude --profile-only` under that entry's own config directory (`~/.claude` for `ordinary`).
+That read opens only the credential file, so when the file is missing or its token is expired or rejected, one further Keychain-aware read covers the declared entries and each takes only the lane located at its own login.
+On macOS, approve each Keychain item once with `quota-axi --allow-keychain-prompt` from a GUI session; without that grant a Keychain-held account stays unmeasured.
+[`bin/fm-account-quota-lib.sh`](../bin/fm-account-quota-lib.sh) owns that read.
 With the [typed resolver](#typed-dispatch-resolution-env-fm_dispatch_provider-fm_dispatch_model) on, that choice is part of its result: each Claude profile expands into one candidate per declared entry, and a `clear` profile line carries the winning `--account`.
 Otherwise firstmate chooses under the [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md) procedure.
 Neither path picks an entry by default, by file order, or from the ambient account, and firstmate never discovers, adds, or copies a login.
@@ -2506,10 +2509,12 @@ The [shared quota library](../bin/fm-quota-axi-lib.sh) accepts schema 5 and sche
 
 The ambient snapshot above describes only the ambient account, so a home that declares [`config/claude-accounts`](#several-claude-accounts-configclaude-accounts) or [`config/codex-accounts`](#several-codex-accounts-configcodex-accounts) gets per-account evidence instead.
 Each profile whose harness is that runner, in a rule's `use` or in `default`, expands into one candidate per declared entry, in file order.
-Each entry is read once through [`bin/fm-account-quota-lib.sh`](../bin/fm-account-quota-lib.sh), the same measurement `bin/fm-claude-account-quota.sh` and `bin/fm-codex-account-quota.sh` print, running `quota-axi --provider <runner> --profile-only --json` under that entry's own root; this adds one such read per declared entry beside the one ambient snapshot and takes no second reading of any account.
+Each entry is read once through [`bin/fm-account-quota-lib.sh`](../bin/fm-account-quota-lib.sh), the same measurement `bin/fm-claude-account-quota.sh` and `bin/fm-codex-account-quota.sh` print, running `quota-axi --provider <runner> --profile-only --json` under that entry's own root; this adds one such read per declared entry beside the one ambient snapshot.
+Claude entries whose credential file is missing, expired, or rejected also share one Keychain-aware read, as "[Several Claude accounts](#several-claude-accounts-configclaude-accounts)" describes; a stale cached reading from it is disclosed and never ranked.
 An entry's candidate takes that reading's rows and the same profile floor, `quota_scope`, runway, and `spendPriority` rules as any other candidate, and its line prints `account=<entry>`.
 An entry that cannot be read, or whose reading has no row for the runner, stays eligible but unranked with the reason disclosed, exactly like any unmeasured candidate, and never outranks a measured entry.
 A rule-level `floor` on that runner's provider holds when any declared entry clears it, is below when every entry is, and is unverifiable otherwise.
+Under a kept rule, each entry is also held to that floor on its own reading: below it is not eligible, and unverifiable is unranked.
 On `clear` for such a runner, the `profile:` line ends with `--account '<entry>'`, ready to pass to `fm-spawn.sh`; no separate account step remains, and a genuine `spendPriority` tie between entries escalates like any other tie.
 The shared-quota opt-out measures no account, so under it firstmate still chooses the entry through the [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md#declared-account-lists) procedure.
 A malformed or unreadable account list is an actionable exit 2, never selected around, and it is refused before the brief is sent.

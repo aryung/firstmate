@@ -29,17 +29,19 @@
 # state; such a snapshot is kept, so the account is reported unmeasured with the
 # vendor's own reason rather than as an unreadable root.
 #
-# A Claude login kept in the macOS Keychain has no credential file, so its
-# --profile-only row is marked notSetUp. When harness is claude and at least
-# one bindable entry's row is notSetUp, fm_account_quota_measure makes one more
-# read for every declared directory at once:
+# A Claude login kept in the macOS Keychain has no credential file, or leaves a
+# stale one behind, so its --profile-only row is marked notSetUp, names an
+# expired access token (authStatus expired_refreshable), or is auth_required.
+# When harness is claude and at least one bindable entry's row is one of those,
+# fm_account_quota_measure makes one more read for every declared directory at
+# once:
 #   env -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR \
 #     -u CLAUDE_CODE_OAUTH_TOKEN -u QUOTA_AXI_CLAUDE_SWAP -u QUOTA_AXI_SNAPSHOT \
 #     QUOTA_AXI_CLAUDE_PROFILES=<declared directories joined by ':'> \
 #     quota-axi --provider claude --full --json --no-credential-refresh
 # quota-axi reports one lane per profile there (the default profile, which is
 # `ordinary`, plus each listed directory), each read only from its own store,
-# and --full names each lane's accountLocator. A notSetUp entry takes the one
+# and --full names each lane's accountLocator. Such an entry takes the one
 # lane whose locator selects it: for `ordinary`, the lane whose keychainService
 # is the unsuffixed `Claude Code-credentials` item (or, where quota-axi reports
 # no keychainService, the lane at ~/.claude); for a directory, the lane whose
@@ -49,7 +51,7 @@
 # every profile selector and token unset, the one profile quota-axi reads is the
 # default one, which is how `ordinary` launches, so `ordinary` takes that read's
 # single claude row. An entry that no lane, or more than one lane, claims keeps
-# its notSetUp row plus an uncertainty line saying why, and is never answered
+# its --profile-only row plus an uncertainty line saying why, and is never answered
 # from another lane or the ambient account. A directory containing ':' cannot
 # be listed and stays unmeasured with that reason. Entries --profile-only
 # already measured keep that reading. The read never passes
@@ -57,7 +59,8 @@
 # quota-axi recorded when the operator once approved that item with
 # `quota-axi --allow-keychain-prompt`; an item without that grant reports
 # quota-axi's own keychain-access reason instead of prompting. A lane served
-# stale from quota-axi's cache adds an uncertainty line saying so.
+# stale from quota-axi's cache binds with no scopes and unknown quota, plus an
+# uncertainty line saying so, so its cached numbers never gate or rank.
 #
 # Each entry binds to its own snapshot's <harness> row and to the scopes that
 # bound <model>: all_models/all_products plus model:<id> and product:<id> for
@@ -139,14 +142,15 @@ fm_account_quota_measure() {
     }
   done <<< "$listed"
 
-  # A Claude entry whose credential file is absent (notSetUp) may still be
-  # signed in through the macOS Keychain, which --profile-only never opens.
+  # A Claude entry whose credential file is absent or stale may still be signed
+  # in through the macOS Keychain, which --profile-only never opens.
   if [ "$rc" -eq 0 ] && [ "$harness" = claude ]; then
-    local jq_not_set_up profiles mode shared_error
+    local jq_file_unusable profiles mode shared_error
     local -a read_args
-    jq_not_set_up='def not_set_up:
-      .snapshot and ([.snapshot.providers[]? | select(.provider == "claude")] | first | .notSetUp == true);'
-    if [ -n "$(jq -r "$jq_not_set_up"' select(not_set_up and (.account == "ordinary" or ((.account | contains(":")) | not))) | .account' "$work/accounts.jsonl")" ]; then
+    jq_file_unusable='def file_unusable:
+      .snapshot and ([.snapshot.providers[]? | select(.provider == "claude")] | first |
+        .notSetUp == true or .state.authStatus == "expired_refreshable" or .state.status == "auth_required");'
+    if [ -n "$(jq -r "$jq_file_unusable"' select(file_unusable and (.account == "ordinary" or ((.account | contains(":")) | not))) | .account' "$work/accounts.jsonl")" ]; then
       profiles=
       while IFS= read -r entry; do
         case "$entry" in
@@ -173,7 +177,7 @@ fm_account_quota_measure() {
         printf '{"providers": []}\n' > "$work/shared.json"
       fi
       if jq -c --slurpfile shared "$work/shared.json" --arg error "$shared_error" --arg mode "$mode" \
-        --arg home "${HOME:-}" "$jq_not_set_up"'
+        --arg home "${HOME:-}" "$jq_file_unusable"'
         [$shared[0].providers[]? | select(.provider == "claude")] as $rows |
         [$rows[] | select((.accountLocator | type) == "object" and .accountLocator.kind == "config-dir")] as $lanes |
         ([$lanes[].accountLocator.keychainService | strings] | length > 0) as $keychains |
@@ -183,12 +187,16 @@ fm_account_quota_measure() {
             [$lanes[] | select(if $keychains then .accountLocator.keychainService == "Claude Code-credentials"
               else .accountLocator.path == ($home + "/.claude") end)]
           else [$lanes[] | select(.accountLocator.path == $e and .accountLocator.keychainService != "Claude Code-credentials")] end;
-        if not_set_up then
+        if file_unusable then
           .account as $e | claimed($e) as $claimed |
           if ($e | startswith("/")) and ($e | contains(":")) then
             .unbound = "a path containing : cannot be named in QUOTA_AXI_CLAUDE_PROFILES"
           elif $error != "" then .unbound = $error
-          elif ($claimed | length) == 1 then .snapshot = {providers: $claimed}
+          elif ($claimed | length) == 1 then
+            if $claimed[0].state.stale == true then
+              .snapshot = {providers: [$claimed[0] | .quotaSemantics = {status: "unknown", effectiveAvailability: []}]} |
+              .unbound = "stale reading served from the quota-axi cache"
+            else .snapshot = {providers: $claimed} end
           elif ($claimed | length) > 1 then .unbound = "\($claimed | length) Keychain-aware lanes claim this account, so none is used"
           else .unbound = "no Keychain-aware lane is located at this account" end
         else . end
@@ -241,7 +249,6 @@ fm_account_quota_report() {
         if $row == null then "\($head)  uncertainty: no \($provider) quota row"
         else
           applicable($row) as $rows |
-          (if $row.state.stale == true then "\($head)  uncertainty: stale reading served from the quota-axi cache" else empty end),
           (if (["known", "partial"] | index($row.quotaSemantics.status)) == null then
             "\($head)  uncertainty: quota \(show($row.quotaSemantics.status))\(if $row.state.status then " (\($row.state.status | flat): \(show($row.state.error)))" else "" end)"
            else empty end),

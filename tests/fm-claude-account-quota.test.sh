@@ -305,6 +305,7 @@ test_keychain_isolation_and_uncertainty() {
     "an ambiguously claimed account must stay unmeasured"
   assert_contains "$out" "row: $CASE/stale  root=$CASE/stale  uncertainty: stale reading served from the quota-axi cache" \
     "a stale bound lane must disclose uncertainty"
+  assert_not_contains "$out" "remaining=55%" "a stale lane's cached numbers must not be reported as quota"
   assert_contains "$out" "row: $CASE/odd:dir  root=$CASE/odd:dir  uncertainty: a path containing : cannot be named in QUOTA_AXI_CLAUDE_PROFILES" \
     "a colon path must report that it cannot be listed"
 
@@ -319,6 +320,52 @@ test_keychain_isolation_and_uncertainty() {
   pass "Keychain isolation, ambiguity, colon paths, stale lanes, and shared failures are handled"
 }
 
+# unusable_file_account <dir> <state-json>: a root whose credential file is
+# present but whose token quota-axi cannot use.
+unusable_file_account() {
+  mkdir -p "$1"
+  jq -n --argjson state "$2" '{
+    schemaVersion: 5,
+    providers: [{provider: "claude", state: $state, quotaSemantics: {status: "unknown", effectiveAvailability: []}}]
+  }' > "$1/quota.json"
+  : > "$1/exit-1"
+}
+
+test_a_stale_credential_file_is_measured_from_the_keychain() {
+  local out rc
+  new_case keychain-expired
+  unusable_file_account "$CASE/user-home/.claude" \
+    '{"status":"unavailable","error":"Claude access token expired","authStatus":"expired_refreshable"}'
+  unusable_file_account "$CASE/work" '{"status":"auth_required","error":"Claude sign-in required"}'
+  jq -s '{schemaVersion: 6, providers: .}' \
+    <(keychain_lane "profile:ord" "$CASE/user-home/.claude" "Claude Code-credentials" 40 0.2) \
+    <(keychain_lane "profile:work" "$CASE/work" "Claude Code-credentials-1234abcd" 75 0.6) \
+    > "$CASE/shared.json"
+  printf 'ordinary\n%s\n' "$CASE/work" > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool); rc=$?
+  expect_code 0 "$rc" "stale credential files should still measure: $out"
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  scope=all_models  status=known  remaining=40%" \
+    "an expired file token should be measured from the Keychain lane"
+  assert_contains "$out" "row: $CASE/work  root=$CASE/work  scope=all_models  status=known  remaining=75%" \
+    "a rejected file token should be measured from the Keychain lane"
+  pass "a stale credential file does not hide a live Keychain login"
+}
+
+test_ordinary_binds_by_path_without_a_keychain_service() {
+  local out
+  new_case path-bind
+  not_set_up_account "$CASE/user-home/.claude"
+  account "$CASE/work" 88 0.9
+  jq -s '{schemaVersion: 6, providers: .}' \
+    <(keychain_lane "profile:ord" "$CASE/user-home/.claude" "" 33 0.2 | jq 'del(.accountLocator.keychainService)') \
+    > "$CASE/shared.json"
+  printf 'ordinary\n%s\n' "$CASE/work" > "$HOME_DIR/config/claude-accounts"
+  out=$(run_tool)
+  assert_contains "$out" "row: ordinary  root=$CASE/user-home/.claude  scope=all_models  status=known  remaining=33%" \
+    "without Keychain services, ordinary binds to the lane at ~/.claude"
+  pass "ordinary binds by path where quota-axi reports no Keychain service"
+}
+
 test_two_accounts_print_their_own_rows
 test_the_model_scope_is_printed
 test_exhausted_and_unreadable_accounts_print_facts
@@ -330,5 +377,7 @@ test_absent_or_malformed_lists_refuse
 test_keychain_accounts_bind_by_account_locator
 test_ordinary_only_keychain_uses_default_read
 test_keychain_isolation_and_uncertainty
+test_a_stale_credential_file_is_measured_from_the_keychain
+test_ordinary_binds_by_path_without_a_keychain_service
 
 echo "# all fm-claude-account-quota tests passed"
