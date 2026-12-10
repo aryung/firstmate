@@ -2229,6 +2229,23 @@ QUOTA_AXI_FIXTURE="$QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out 
 assert_contains "$out" 'fall through to default' "every account below the rule floor falls through to default"
 assert_contains "$out" "  profile: --harness 'claude' --model 'opus' --account '$SECOND_CLAUDE'" "the default's own Claude profile is expanded per account and chosen on its best account"
 assert_not_contains "$out" "'fable'" "the rule's fable profile is not offered once its floor fails on every account"
+
+# Another harness on the same provider is bound to the ambient row (fable 15%),
+# so a declared account clearing the floor must not carry it.
+jq '.rules[0].use = [.rules[0].use, {harness:"pi",model:"anthropic/fable",provider:"claude"}]' "$BASE_RULES" > "$RULES"
+jq '(.providers[] | select(.provider == "claude").quotaSemantics.effectiveAvailability[].selection.spendPriority) = 5' "$QUOTA" > "$ACCT_QUOTA"
+acct_quota "$SECOND_CLAUDE" claude 90 1.0 through_reset 60
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+assert_contains "$out" "--account '$SECOND_CLAUDE'" "the account above the floor wins over a pi profile below it"
+printf '%s\n' "$out" | grep "candidate: pi:" | grep -q 'not eligible: rule floor model:fable below 20%' ||
+  fail "the pi candidate is held to the rule floor on its own ambient row"
+acct_quota "$ACCT_HOME/.claude" claude 40 0.2 through_reset 12
+acct_quota "$SECOND_CLAUDE" claude 90 1.0 through_reset 12
+jq '(.providers[] | select(.provider == "claude").quotaSemantics.effectiveAvailability[] |
+    select(.scope == "model:fable").effectivePercentRemaining) = 70' "$ACCT_QUOTA" > "$ACCT_QUOTA.tmp" && mv "$ACCT_QUOTA.tmp" "$ACCT_QUOTA"
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+assert_contains "$out" "  profile: --harness 'pi' --model 'anthropic/fable'" \
+  "the rule is kept for a pi profile whose own row clears the floor"
 rm -f "$HOME_DIR/config/claude-accounts"
 pass "a rule-level floor on a declared-account runner is judged on every declared account"
 

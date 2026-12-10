@@ -2513,8 +2513,8 @@ Each entry is read once through [`bin/fm-account-quota-lib.sh`](../bin/fm-accoun
 Claude entries whose credential file is missing, expired, or rejected also share one Keychain-aware read, as "[Several Claude accounts](#several-claude-accounts-configclaude-accounts)" describes; a stale cached reading from it is disclosed and never ranked.
 An entry's candidate takes that reading's rows and the same profile floor, `quota_scope`, runway, and `spendPriority` rules as any other candidate, and its line prints `account=<entry>`.
 An entry that cannot be read, or whose reading has no row for the runner, stays eligible but unranked with the reason disclosed, exactly like any unmeasured candidate, and never outranks a measured entry.
-A rule-level `floor` on that runner's provider holds when any declared entry clears it, is below when every entry is, and is unverifiable otherwise.
-Under a kept rule, each entry is also held to that floor on its own reading: below it is not eligible, and unverifiable is unranked.
+A rule-level `floor` on that runner's provider is judged on the readings the rule's candidates of that provider are bound to, or on every declared entry when the rule names none: it holds when any clears it, is below when every one is, and is unverifiable otherwise.
+Under a kept rule, each candidate of that provider, including one on another harness bound to the ambient snapshot, is also held to that floor on its own reading: below it is not eligible, and unverifiable is unranked.
 On `clear` for such a runner, the `profile:` line ends with `--account '<entry>'`, ready to pass to `fm-spawn.sh`; no separate account step remains, and a genuine `spendPriority` tie between entries escalates like any other tie.
 The shared-quota opt-out measures no account, so under it firstmate still chooses the entry through the [`quota-array-dispatch`](../.agents/skills/quota-array-dispatch/SKILL.md#declared-account-lists) procedure.
 A malformed or unreadable account list is an actionable exit 2, never selected around, and it is refused before the brief is sent.

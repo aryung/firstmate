@@ -788,24 +788,28 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
   def expand($c):
     if ($accts[0][$c.harness] // null) != null then ($accts[0][$c.harness].entries[] | $c + {account: .account})
     else $c end;
-  # A rule floor also holds each declared account to its own reading, so one
-  # account clearing it never carries a sibling that does not.
+  # Where the floor provider declares accounts, a rule floor also holds each of
+  # its candidates to the reading it is bound to, so one reading clearing it
+  # never carries another that does not.
   def under_rule_floor($f):
-    if $f == null or .profile.account == null or .provider != $f.provider or (.eligible | not) then .
-    else floor_state($f; .profile; $f.provider; "") as $state |
+    if $f == null or .provider != $f.provider or (.eligible | not) or (any($accts[0][]; .provider == $f.provider) | not) then .
+    else floor_state($f; .profile; $f.provider; lane_of(.profile)) as $state |
       if $state == "below" then del(.unranked, .unknown) + {eligible: false, reason: "rule floor \($f.scope) below \($f.min_percent)%"}
       elif $state == "unknown" and ((.unranked // false) | not) then . + {unranked: true, unknown: true, reason: "rule floor \($f.scope) is unverifiable: not rankable"}
       else . end
     end;
   def evaluate_all($use; $f): [$use[] | expand(.) | evaluate(.) | under_rule_floor($f)];
   # A rule floor on a provider whose runner declares accounts holds when any
-  # declared account clears it, is below when every one is, and is unverifiable
-  # otherwise; any other provider is judged on the one snapshot.
+  # reading the rule'"'"'s candidates of that provider are bound to clears it (every
+  # declared account when the rule names none), is below when every one is, and
+  # is unverifiable otherwise; any other provider is judged on the one snapshot.
   def rule_floor_state($rule):
     if $rule == null or $rule.floor == null then "none"
     else ([$accts[0] | to_entries[] | select(.value.provider == $rule.floor.provider)] | .[0]) as $runner |
       if $runner == null then floor_state($rule.floor; {}; $rule.floor.provider; "")
-      else [$runner.value.entries[] | floor_state($rule.floor; {harness: $runner.key, account: .account}; $rule.floor.provider; "")] as $states |
+      else [profiles($rule.use)[] | expand(.) | select(provider_of(.) == $rule.floor.provider)] as $bound |
+        [(if ($bound | length) > 0 then $bound[] else $runner.value.entries[] | {harness: $runner.key, account: .account} end)
+          | floor_state($rule.floor; .; $rule.floor.provider; lane_of(.))] as $states |
         if any($states[]; . == "ok") then "ok"
         elif all($states[]; . == "below") then "below"
         else "unknown" end
