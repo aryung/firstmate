@@ -1192,6 +1192,9 @@ crew_dispatch_validate() {
   err=$(jq -r --argjson typed "$typed_active" --argjson verified_harnesses "$verified_harnesses" --arg provider_re "$FM_QUOTA_PROVIDER_ID_RE" '
     def verified($h): $verified_harnesses | index($h);
     def provider_id($p): ($p | type) == "string" and ($p | test($provider_re));
+    # An agy model id carries its level as a suffix and --effort must equal it
+    # (bin/fm-spawn.sh agy_effort_validate owns the rule).
+    def agy_level($m): (if ($m | type) == "string" then [$m | capture("-(?<l>xhigh|high|medium|low)$") | .l] else [] end) | first;
     def effort_ok($h; $m; $e):
       if $e == null then true
       elif ($e | type) != "string" then false
@@ -1199,7 +1202,7 @@ crew_dispatch_validate() {
       elif $h == "claude" then (["low","medium","high","xhigh","max"] | index($e))
       elif $h == "codex" then ((["low","medium","high","xhigh"] | index($e)) != null or ($e == "max" and $m == "gpt-5.6-luna"))
       elif $h == "grok" then (["low","medium","high"] | index($e))
-      elif $h == "agy" then (["low","medium","high"] | index($e))
+      elif $h == "agy" then (agy_level($m) as $l | if $l != null then $e == $l else (["low","medium","high"] | index($e)) end)
       elif $h == "kiro" then (["low","medium","high","xhigh","max"] | index($e))
       elif $h == "pi" or $h == "pi-signed" or $h == "omp" then (["low","medium","high","xhigh","max"] | index($e))
       elif $h == "muse" then (["low","medium","high","xhigh","max"] | index($e))

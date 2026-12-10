@@ -83,11 +83,26 @@ gemini-3.8-flash-low	Gemini 3.8 Flash (Low)
 ...
 ```
 
-`agy --help` documents `--effort` as `low|medium|high` and `--model` as the model for the session.
+On agy 1.2.0, `agy --help` documented `--effort` as `low|medium|high` and `--model` as the model for the session.
 The bare `gemini-3.8-flash` id from this home's previous config is not listed; only the suffixed `-high`, `-medium`, and `-low` variants are.
 `bin/fm-spawn.sh`'s `agy_model_validate` refuses a requested id a reachable `agy models` listing omits, and launches unvalidated with a stderr notice when the listing is unreachable.
 The listing is a remote fetch (`Fetching available models...`), so the probe runs with stdin detached under the shared hard bound from `bin/fm-timeout-lib.sh` (15 seconds by default, `FM_AGY_MODELS_TIMEOUT`; a non-positive or non-numeric value clamps back to that default); a stalled fetch or a sign-in prompt is cut off and falls through to the unvalidated launch instead of blocking the spawn before any pane exists.
 Print mode (`agy -p "Reply with exactly: AGY_PRINT_PROBE_OK" --model gemini-3.8-flash-low`) returned the exact reply with exit 0 in about 8 seconds, proving the credential path without a pane.
+
+On agy 1.5.28 (macOS arm64, 2026-12-10), `--effort` must equal the level suffix that the model id already carries (`-low`, `-medium`, `-high`, `-xhigh`).
+Print mode (`agy -p "Reply with OK only." <flags> --output-format json`) refused a conflicting pair and accepted a matching or absent effort:
+
+| Flags | Result |
+|---|---|
+| `--model gemini-4-hydrogen-xhigh --effort high` | `invalid model selection (--model "gemini-4-hydrogen-xhigh" --effort "high"): --model gemini-4-hydrogen-xhigh conflicts with --effort=high` |
+| `--model gemini-4-hydrogen-xhigh --effort xhigh` | success |
+| `--model gemini-4-hydrogen-xhigh` | success |
+| `--model gemini-4-hydrogen-low --effort high` | the same conflict error |
+| `--model gemini-4-carbon-high --effort xhigh` | the same conflict error |
+
+The interactive mode Firstmate launches does not refuse: `agy --prompt-interactive "..." --model gemini-4-hydrogen-xhigh --effort high --dangerously-skip-permissions` printed `--model gemini-4-hydrogen-xhigh conflicts with --effort=high. Using "Gemini 4 Hydrogen (Medium)" instead.` and its status row read `Gemini 4 Hydrogen · medium`.
+Without `--effort`, the same launch showed `Gemini 4 Hydrogen (XHigh)` and the status row `auto · Gemini 4 Hydrogen · xhigh` with no warning.
+`bin/fm-spawn.sh`'s `agy_effort_validate` therefore refuses an explicit effort that differs from the model's suffix before any pane exists, and the dispatch-config validators flag the same pair; `tests/fm-agy-harness.test.sh`, `tests/fm-dispatch-resolve.test.sh`, and `tests/fm-bootstrap.test.sh` pin the rule.
 
 ## Busy state: the pinned status row, unknown on absence
 

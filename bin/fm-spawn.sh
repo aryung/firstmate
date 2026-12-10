@@ -2877,6 +2877,35 @@ agy_model_validate() {  # <agy-bin> <model>
   return 1
 }
 
+# agy model ids carry their reasoning level as a suffix (gemini-4-hydrogen-xhigh,
+# gemini-3.8-flash-low), and agy requires --effort to equal it: print mode
+# exits with "--model <id> conflicts with --effort=<level>", while the
+# interactive mode firstmate launches prints that warning and silently runs a
+# different level (verified, agy 1.5.x: Hydrogen xhigh with --effort high ran
+# Hydrogen Medium). An explicit effort that differs from the suffix therefore
+# refuses before any pane exists; a matching or absent effort lets the model id
+# carry the level. Relaunch passes through the same check. The dispatch-config
+# validators in bin/fm-dispatch-resolve.sh and bin/fm-bootstrap.sh apply the
+# same rule so a conflicting profile is flagged at intake.
+agy_model_effort_level() {  # <model> -> its level suffix, or nothing
+  case "$1" in
+  *-xhigh) printf xhigh ;;
+  *-high) printf high ;;
+  *-medium) printf medium ;;
+  *-low) printf low ;;
+  esac
+}
+
+agy_effort_validate() {  # <model> <effort>
+  local model=$1 effort=$2 level
+  level=$(agy_model_effort_level "$model")
+  [ -n "$level" ] || return 0
+  [ -n "$effort" ] && [ "$effort" != default ] || return 0
+  [ "$effort" != "$level" ] || return 0
+  echo "error: agy model '$model' carries effort level '$level' and conflicts with --effort $effort; agy's interactive mode would silently run a different level, so pass --effort $level or omit --effort" >&2
+  return 1
+}
+
 # kiro pre-launch model validation. `kiro-cli chat --agent-engine v2
 # --list-models -f json` (kiro-cli 2.21.4) prints
 # {"models":[{"model_id":"<id>",...}],"default_model":"auto"} for the account's
@@ -3622,6 +3651,7 @@ if [ "$HARNESS" = omp ]; then
   omp_model_validate "$OMP_BIN" "$MODEL" "$OMP_PROFILE_PIN" || exit 1
 fi
 if [ "$HARNESS" = agy ]; then
+  agy_effort_validate "$MODEL" "$EFFORT" || exit 1
   agy_model_validate "$AGY_BIN" "$MODEL" || exit 1
 fi
 # polytoken's model validation composes firstmate's model and effort axes into
@@ -3999,8 +4029,11 @@ effort_flag_for_harness() {
     esac
     ;;
   agy)
-    # agy 1.2.0 --effort accepts exactly low|medium|high, so xhigh and max are
-    # omitted rather than passed as known-bad values (record-and-omit).
+    # agy's real constraint is that --effort equal the model id's level
+    # suffix; agy_effort_validate refuses a conflicting pair before any pane
+    # exists, so an effort reaching here matches the suffix or the model has
+    # none. low|medium|high pass through; xhigh and max stay record-and-omit,
+    # and a -xhigh model id already carries xhigh on its own.
     case "$effort" in
     low | medium | high) printf -- '--effort %s ' "$(shell_quote "$effort")" ;;
     esac
