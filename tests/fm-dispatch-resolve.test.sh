@@ -2248,8 +2248,17 @@ QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code
 assert_contains "$out" "  profile: --harness 'codex' --model 'gpt-5.6-sol'" "a stale reading does not outrank a measured candidate"
 printf '%s\n' "$out" | grep "account=ordinary" | grep -q -- '-> eligible, unranked: .*stale reading served from the quota-axi cache' ||
   fail "the stale account is eligible and unranked with its staleness disclosed"
-rm -f "$ACCT_HOME/keychain.json" "$HOME_DIR/config/claude-accounts"
 pass "a stale Keychain reading is disclosed and never ranked"
+
+# A Keychain lane quota-axi cannot open names quota-axi's own reason.
+jq '.providers[0] |= (.state = {status: "auth_required", error: "keychain_prompt_required"} |
+  .quotaSemantics = {status: "unknown", effectiveAvailability: []})' "$ACCT_HOME/keychain.json" > "$ACCT_HOME/keychain.tmp"
+mv "$ACCT_HOME/keychain.tmp" "$ACCT_HOME/keychain.json"
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+printf '%s\n' "$out" | grep "account=ordinary" | grep -q -- '-> eligible, unranked: .*auth_required: keychain_prompt_required' ||
+  fail "an unmeasured account names quota-axi's own state and reason"
+rm -f "$ACCT_HOME/keychain.json" "$HOME_DIR/config/claude-accounts"
+pass "an unmeasured Keychain account discloses quota-axi's reason"
 
 # The Codex list expands the same way, bound to each CODEX_HOME's own reading.
 cp "$ACCT_RULES" "$RULES"

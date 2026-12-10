@@ -762,7 +762,8 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
       elif (measured($c; $p; $lane) | not) then
         ($rows | first) as $row |
         (if ($c.account // null) != null and (entry_of($c).unbound // "") != "" then "account \($c.account) not measured: \(entry_of($c).unbound)"
-         else "provider \($p) unmeasured (\(prov($c; $p; $lane).quotaSemantics.status))" end) as $why |
+         else "provider \($p) unmeasured (\(prov($c; $p; $lane).quotaSemantics.status))"
+           + (if ($c.account // null) != null then (prov($c; $p; $lane).state | if .status then " (\(.status): \(.error // "-"))" else "" end) else "" end) end) as $why |
         {profile: $c, provider: $p, bounds: $bounds, scope: ($row.scope // null), pct: ($row.effectivePercentRemaining // null), runway: ($row.runway.status // null), eligible: true, unranked: true, unknown: true, reason: $why}
       elif ($c.quota_scope != null and (any($rows[]; .scope == $c.quota_scope) | not)) then
         {profile: $c, provider: $p, bounds: $bounds, scope: $c.quota_scope, eligible: true, unranked: true, unknown: true, reason: "declared quota_scope \($c.quota_scope) has no quota row for provider \($p): not rankable"}
