@@ -69,9 +69,12 @@
 #   binds to its own row, and takes the same floor, runway, and spendPriority
 #   rules as any candidate. An entry that cannot be measured stays eligible and
 #   unranked with its reason disclosed. A rule floor on that runner's provider
-#   holds when any declared entry clears it. The shared-quota opt-out measures
-#   no account, so the account is then chosen separately. Without a list,
-#   behavior and output are unchanged.
+#   is judged on the readings the rule's candidates of that provider are bound
+#   to, or on every declared entry when the rule names none: it holds when any
+#   clears it, is below when every one is, and is unverifiable otherwise. Under
+#   a kept rule each of those candidates is also held to it on its own reading.
+#   The shared-quota opt-out measures no account, so the account is then chosen
+#   separately. Without a list, behavior and output are unchanged.
 #   The model never sees quota, catalogs, approvals, preferred_provider,
 #   confidence floors, `why`, or `use`. With no rules, it returns a non-clear
 #   result so firstmate keeps using the existing intake.
