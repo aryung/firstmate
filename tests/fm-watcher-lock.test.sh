@@ -170,16 +170,18 @@ test_stale_watch_lock_reclaimed() {
   i=0
   live=0
   lock_pid=
-  while [ "$i" -lt 50 ]; do
+  # Reclaim runs the same fork-heavy startup as a fresh watcher. Reuse its
+  # existing ceiling so concurrent validation does not turn load into failure.
+  while [ "$i" -lt "$ARM_FAIL_EXIT_POLLS" ]; do
     live=0
     is_live_non_zombie "$pid" && live=1
     lock_pid=$(cat "$state/.watch.lock/pid" 2>/dev/null || true)
-    [ "$live" -eq 1 ] && [ "$lock_pid" != "$dead_pid" ] && break
+    [ "$live" -eq 1 ] && [ "$lock_pid" = "$pid" ] && break
     sleep 0.1
     i=$((i + 1))
   done
   [ "$live" -eq 1 ] || fail "watcher did not reclaim stale lock and stay alive"
-  [ "$lock_pid" != "$dead_pid" ] || fail "stale watch lock pid was not replaced"
+  [ "$lock_pid" = "$pid" ] || fail "stale watch lock pid was not replaced: $(cat "$out")"
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   pass "killed watcher stale lock is reclaimed"
@@ -1063,7 +1065,7 @@ test_lock_reclaims_holder_whose_identity_no_longer_recomputes() {
   # identity still recomputes for its live pid. A mismatch is reclaimed
   # without signalling the pid; a matching identity, or no recorded identity
   # at all, still reads as live.
-  local dir home state lockdir live identity out case_name recorded
+  local dir home state lockdir live identity out case_name recorded i
   dir=$(make_case lock-identity-mismatch)
   mkdir -p "$dir/home/state"
   ln -s "$dir/home" "$dir/logical-home"
@@ -1071,8 +1073,18 @@ test_lock_reclaims_holder_whose_identity_no_longer_recomputes() {
   # if an assertion below fails before the kill at the end. A python holder
   # carries that name as its own argument instead of through `exec -a`, which a
   # multicall sleep rejects by dispatching on argv[0] and exiting at once.
-  python3 -c 'import sys, time; time.sleep(300)' "$dir/holder" >/dev/null 2>&1 &
+  # The ready file is written only once the process runs as Python, so the
+  # identity read below is the holder's own rather than that of the forked shell
+  # or of a python3 wrapper that has not exec'd yet.
+  python3 -c 'import pathlib, sys, time; pathlib.Path(sys.argv[2]).write_text("ready\n"); time.sleep(300)' "$dir/holder" "$dir/holder.ready" >/dev/null 2>&1 &
   live=$!
+  i=0
+  while [ "$i" -lt 100 ] && [ ! -s "$dir/holder.ready" ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  [ -s "$dir/holder.ready" ] \
+    || { kill "$live" 2>/dev/null || true; fail "identity fixture holder never became ready"; }
   for home in "$dir/home" "$dir/logical-home"; do
     state="$home/state"
     lockdir="$state/.watch.lock"
@@ -1121,7 +1133,7 @@ test_lock_keeps_live_daemon_holder_with_stale_identity() {
   # re-checks that it still owns its lock, so reclaiming a live daemon's lock
   # over a pre-UTC-pin local-time identity would leave two daemons running.
   # Its lock keeps the pid-start-then-pid-liveness answer.
-  local dir state lockdir live identity legacy out recorded
+  local dir state lockdir live identity legacy out recorded i
   dir=$(make_case lock-daemon-stale-identity)
   state="$dir/state"
   lockdir="$state/.supervise-daemon.lock"
@@ -1129,8 +1141,18 @@ test_lock_keeps_live_daemon_holder_with_stale_identity() {
   # if an assertion below fails before the kill at the end. A python holder
   # carries that name as its own argument instead of through `exec -a`, which a
   # multicall sleep rejects by dispatching on argv[0] and exiting at once.
-  python3 -c 'import sys, time; time.sleep(300)' "$dir/holder" >/dev/null 2>&1 &
+  # The ready file is written only once the process runs as Python, so the
+  # identity read below is the holder's own rather than that of the forked shell
+  # or of a python3 wrapper that has not exec'd yet.
+  python3 -c 'import pathlib, sys, time; pathlib.Path(sys.argv[2]).write_text("ready\n"); time.sleep(300)' "$dir/holder" "$dir/holder.ready" >/dev/null 2>&1 &
   live=$!
+  i=0
+  while [ "$i" -lt 100 ] && [ ! -s "$dir/holder.ready" ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  [ -s "$dir/holder.ready" ] \
+    || { kill "$live" 2>/dev/null || true; fail "fixture daemon never became ready"; }
   identity=$(FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_pid_identity "$2"' _ "$LIB" "$live") \
     || fail "could not identify the fixture daemon"
   legacy=$(COLUMNS=10000 LC_ALL=C TZ=America/Los_Angeles ps -p "$live" -o lstart= -o command= 2>/dev/null | sed 's/^[[:space:]]*//')

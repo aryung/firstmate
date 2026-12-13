@@ -213,10 +213,12 @@ pass "default queue and execution bounds independently cover long polls"
 # shellcheck disable=SC2031 # The earlier assignment was confined to DEFAULT_BOUNDS.
 export FM_REMOTE_JOB_STATE_ROOT="$STATE_ROOT"
 export FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux
+# The initial round trip checks transport, not deadlines. Leave headroom for
+# staging and worker startup; timeout cases below set their own short bounds.
 # shellcheck disable=SC2031 # The sourced defaults above were confined to DEFAULT_BOUNDS.
-export FM_REMOTE_JOB_QUEUE_TIMEOUT=5
+export FM_REMOTE_JOB_QUEUE_TIMEOUT=60
 # shellcheck disable=SC2031 # The sourced defaults above were confined to DEFAULT_BOUNDS.
-export FM_REMOTE_JOB_TIMEOUT=5
+export FM_REMOTE_JOB_TIMEOUT=30
 # shellcheck source=bin/fm-remote-job-lib.sh
 . "$ROOT/bin/fm-remote-job-lib.sh"
 
@@ -321,7 +323,7 @@ pass "operator PATH orders discovered tool installs deterministically"
 
 HOME="$ACCOUNT_HOME" PATH="$RUNTIME_BIN:/usr/bin:/bin:/usr/sbin:/sbin" FM_FAKE_PERL_LOG="$FAKE_PERL_LOG" \
   USER=fm-test-user LOGNAME=fm-test-login FM_ROOT_OVERRIDE="$REMOTE_ROOT" FM_REMOTE_JOB_STATE_ROOT="$STATE_ROOT" \
-  FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux FM_REMOTE_JOB_TIMEOUT=5 \
+  FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux FM_REMOTE_JOB_TIMEOUT=30 \
   "$REMOTE_ROOT/bin/fm-remote-job-worker.sh" > "$TMP_ROOT/worker.out" 2> "$TMP_ROOT/worker.err" &
 for _ in $(seq 1 100); do
   [ -f "$STATE_ROOT/worker.ready" ] && break
@@ -354,7 +356,7 @@ JOB_DIR="$STATE_ROOT/jobs/$JOB_ID"
 [ "$(file_mode "$JOB_DIR")" = 700 ] \
   || fail "staged job directory is not mode 0700"
 fm_remote_job_wait "$ACCOUNT_HOME" "$JOB_ID" || fail "$FM_REMOTE_JOB_ERROR"
-[ "$FM_REMOTE_JOB_EXIT" -eq 0 ] || fail "the completed probe did not preserve exit status"
+[ "$FM_REMOTE_JOB_EXIT" -eq 0 ] || fail "the completed probe did not preserve exit status (exit=$FM_REMOTE_JOB_EXIT, state=$(cat "$JOB_DIR/state")): $(cat "$FM_REMOTE_JOB_STDERR" "$TMP_ROOT/worker.err")"
 OUT=$(<"$FM_REMOTE_JOB_STDOUT")
 assert_contains "$OUT" "home=$REMOTE_HOME" "the worker did not pass the staged FM_HOME"
 assert_contains "$OUT" "root=$REMOTE_ROOT" "the worker did not pass the configured root"
@@ -1040,7 +1042,7 @@ for _ in $(seq 1 100); do
   sleep 0.05
 done
 if kill -0 "$LOST_TERM_PID" 2>/dev/null; then
-  fail "a burst of TERMs after ownership loss left the old worker alive"
+  fail "a burst of TERMs after ownership loss left the old worker alive (stderr: $(cat "$TMP_ROOT/replacement-lost.err"))"
 fi
 wait "$LOST_TERM_PID" 2>/dev/null || true
 LOST_DEAD_PID=$LOST_TERM_PID
@@ -1063,7 +1065,7 @@ for _ in $(seq 1 100); do
   sleep 0.05
 done
 if kill -0 "$REPLACEMENT_OWNER_PID" 2>/dev/null; then
-  fail "the replacement owner did not finish its own TERM shutdown"
+  fail "the replacement owner did not finish its own TERM shutdown (stderr: $(cat "$TMP_ROOT/replacement-owner.err"))"
 fi
 wait "$REPLACEMENT_OWNER_PID" 2>/dev/null || true
 REPLACEMENT_OWNER_PID=
@@ -1191,7 +1193,7 @@ until [ "$(ps -o state= -p "$STALL_REPLACEMENT_PID" 2>/dev/null | cut -c1)" = Z 
 done
 [ "$(ps -o state= -p "$STALL_REPLACEMENT_PID" 2>/dev/null | cut -c1)" = Z ] \
   || ! kill -0 "$STALL_REPLACEMENT_PID" 2>/dev/null \
-  || fail "the replacement did not finish its own TERM shutdown"
+  || fail "the replacement did not finish its own TERM shutdown (stderr: $(cat "$TMP_ROOT/stall-replacement.err"))"
 wait "$STALL_REPLACEMENT_PID" 2>/dev/null || true
 STALL_REPLACEMENT_PID=
 STALL_JOB_GROUP=
