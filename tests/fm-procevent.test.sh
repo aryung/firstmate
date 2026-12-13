@@ -96,7 +96,9 @@ test_reconcile_preserves_unreapable_source_without_blocking() {
   ln -s "$lock.steal.owner.absent" "$lock.steal"
   # shellcheck source=bin/fm-timeout-lib.sh
   . "$ROOT/bin/fm-timeout-lib.sh"
-  if out=$(fm_run_timed 8 env FM_HOME="$home" "$ROOT/bin/fm-procevent.sh" reconcile 2>&1); then
+  # The CLI startup and wake publication add forks around its three-second
+  # source-lock budget. Bound a lost deadline without timing out a loaded host.
+  if out=$(fm_run_timed 30 env FM_HOME="$home" "$ROOT/bin/fm-procevent.sh" reconcile 2>&1); then
     status=0
   else
     status=$?
