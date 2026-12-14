@@ -151,11 +151,93 @@ fm_parent_channel_clean_note() {  # <text>
   printf '%s' "$1" | LC_ALL=C tr '\t\r\n' '   ' | cut -c1-1200
 }
 
+# Append-only writer guard. The reader already fails closed when the bytes before
+# its cursor change. Writers keep the last known prefix length and digest so an
+# in-place rewrite is rejected before a new line is appended. Removing the
+# sidecar after a human has verified and repaired the channel explicitly starts
+# a new writer observation; there is no automatic cursor reset.
+fm_parent_channel_append_guard_path() {  # <channel-path>
+  printf '%s.append-guard\n' "$1"
+}
+
+fm_parent_channel_hash_file() {  # <file>
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+fm_parent_channel_guarded_append_file() {  # <channel-path> <append-file>
+  local path=$1 additions=$2 guard lock tmp size expected_size expected_hash
+  local actual_hash new_size new_hash i=0
+  [ -f "$additions" ] && [ ! -L "$additions" ] || return 1
+  [ ! -L "$path" ] || return 1
+  if [ ! -e "$path" ]; then
+    mkdir -p "$(dirname "$path")" || return 1
+    (umask 077; : > "$path") || return 1
+  fi
+  [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  guard=$(fm_parent_channel_append_guard_path "$path")
+  lock="$path.append-lock"
+  if [ -e "$lock" ] || [ -L "$lock" ]; then
+    [ -d "$lock" ] && [ ! -L "$lock" ] || return 1
+  fi
+  while ! mkdir "$lock" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 200 ] || return 1
+    sleep 0.01
+  done
+  if [ -e "$guard" ] || [ -L "$guard" ]; then
+    [ -f "$guard" ] && [ ! -L "$guard" ] || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    {
+      IFS= read -r expected_size
+      IFS= read -r expected_hash
+      ! IFS= read -r
+    } < "$guard" || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    case "$expected_size" in ''|*[!0-9]*) rmdir "$lock" 2>/dev/null || true; return 1 ;; esac
+    case "$expected_hash" in *[!A-Fa-f0-9]*|'') rmdir "$lock" 2>/dev/null || true; return 1 ;; esac
+    [ "${#expected_hash}" -eq 64 ] || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    size=$(LC_ALL=C wc -c < "$path" | tr -d '[:space:]')
+    case "$size" in ''|*[!0-9]*) rmdir "$lock" 2>/dev/null || true; return 1 ;; esac
+    if [ "$size" -lt "$expected_size" ]; then
+      printf 'fm-parent-channel: append-only prefix changed: %s\n' "$path" >&2
+      rmdir "$lock" 2>/dev/null || true
+      return 2
+    fi
+    actual_hash=$(head -c "$expected_size" "$path" | {
+      if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'; else sha256sum | awk '{print $1}'; fi
+    }) || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    if [ "$actual_hash" != "$expected_hash" ]; then
+      printf 'fm-parent-channel: append-only prefix changed: %s\n' "$path" >&2
+      rmdir "$lock" 2>/dev/null || true
+      return 2
+    fi
+  else
+    expected_size=$(LC_ALL=C wc -c < "$path" | tr -d '[:space:]')
+    expected_hash=$(fm_parent_channel_hash_file "$path") || { rmdir "$lock" 2>/dev/null || true; return 1; }
+  fi
+  cat "$additions" >> "$path" || { rmdir "$lock" 2>/dev/null || true; return 1; }
+  new_size=$(LC_ALL=C wc -c < "$path" | tr -d '[:space:]')
+  new_hash=$(fm_parent_channel_hash_file "$path") || { rmdir "$lock" 2>/dev/null || true; return 1; }
+  tmp=$(umask 077; mktemp "$guard.XXXXXX") || { rmdir "$lock" 2>/dev/null || true; return 1; }
+  if ! printf '%s\n%s\n' "$new_size" "$new_hash" > "$tmp" || ! chmod 600 "$tmp" \
+    || ! mv -f -- "$tmp" "$guard"; then
+    rm -f -- "$tmp"
+    rmdir "$lock" 2>/dev/null || true
+    return 1
+  fi
+  rmdir "$lock" 2>/dev/null || return 1
+  return 0
+}
+
 # Append <line> once, using fm-classify-lib.sh's retry contract. Time-insensitive:
 # the caller declaring a new event is the one that stamps it. With <key>, the
 # line is compared only against that key's latest line, not the whole history.
 fm_parent_channel_append_once() {  # <path> <line> [key]
-  local path=$1 line=$2 key=${3:-} latest wanted
+  local path=$1 line=$2 key=${3:-} latest wanted tmp rc
   if [ -e "$path" ] || [ -L "$path" ]; then
     [ -f "$path" ] && [ ! -L "$path" ] || return 1
   else
@@ -168,7 +250,14 @@ fm_parent_channel_append_once() {  # <path> <line> [key]
   elif status_event_recorded "$path" "$line"; then
     return 0
   fi
-  printf '%s\n' "$line" >> "$path"
+  tmp=$(umask 077; mktemp "$(dirname "$path")/.parent-channel-line.XXXXXX") || return 1
+  if ! printf '%s\n' "$line" > "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  fm_parent_channel_guarded_append_file "$path" "$tmp" || rc=$?
+  rm -f -- "$tmp"
+  return "${rc:-0}"
 }
 
 # The untimed last line of <path> that states decision key <key>, into

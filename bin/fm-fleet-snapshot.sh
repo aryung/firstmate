@@ -225,6 +225,8 @@ esac
 # shellcheck source=bin/fm-classify-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-classify-lib.sh"
+# shellcheck source=bin/fm-busy-lib.sh
+. "$SCRIPT_DIR/fm-busy-lib.sh"
 # shellcheck source=bin/fm-ff-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-ff-lib.sh"  # validate_secondmate_home: shared seeded-home boundary checks
@@ -992,7 +994,97 @@ main_inventory_json() {  # <backlog-json-file> <tasks-json-file>
 # validated parent read needs.
 # This mode never reads parent events or terminal text and never aggregates
 # nested secondmates.
+secondmate_supervision_json() {
+  local queue="$STATE/.wake-queue" row queue_first='null' queue_count=0
+  local beacon="$STATE/.last-watcher-beat" beacon_epoch=null beacon_age=null
+  local busy_records='[]' busy_state=unknown busy_seen=0 busy_unknown=0
+  local waits='[]' f id raw state detail line identity until record
+  if [ -f "$queue" ] && [ ! -L "$queue" ]; then
+    queue_count=$(awk -F '\t' 'NF >= 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { n++ } END { print n + 0 }' "$queue" 2>/dev/null || printf '0')
+    row=$(awk -F '\t' '
+      function declared_external_pause(kind, payload) {
+        return kind == "stale" && payload ~ /^stale: .*\(paused [0-9]+s, awaiting external - declared (pause,|paused\))/
+      }
+      NF >= 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && !declared_external_pause($3, $5) {
+        if (!found || $2 < seq) { found=1; seq=$2; row=$0 }
+      }
+      END { if (found) print row }
+    ' "$queue" 2>/dev/null || true)
+    if [ -n "$row" ]; then
+      IFS=$'\t' read -r epoch seq kind key payload <<EOF
+$row
+EOF
+      queue_first=$(jq -cn --arg epoch "$epoch" --arg seq "$seq" --arg kind "$kind" \
+        --arg key "$key" --arg payload "$payload" \
+        '{epoch:($epoch|tonumber),seq:($seq|tonumber),kind:$kind,key:$key,payload:$payload}')
+    fi
+  fi
+  if [ -f "$beacon" ] && [ ! -L "$beacon" ]; then
+    beacon_epoch=$(file_mtime_epoch "$beacon")
+    case "$beacon_epoch" in ''|*[!0-9]*) beacon_epoch=null ;; *)
+      beacon_age=$((SNAPSHOT_EPOCH - beacon_epoch))
+      [ "$beacon_age" -lt 0 ] && beacon_age=0
+      ;;
+    esac
+  fi
+  for f in "$STATE"/*.busy-state; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    id=${f##*/}; id=${id%.busy-state}
+    raw=$(fm_busy_record_read "$STATE" "$id" 2>/dev/null) || raw="unknown ${raw:-unreadable}"
+    state=${raw%% *}
+    [ "$state" = "$raw" ] && detail= || detail=${raw#* }
+    case "$state" in
+      busy) busy_seen=1 ;;
+      idle) ;;
+      *) busy_unknown=1; state=unknown ;;
+    esac
+    record=$(jq -cn --arg id "$id" --arg state "$state" --arg detail "$detail" \
+      '{id:$id,state:$state,detail:$detail}')
+    busy_records=$(jq -cn --argjson records "$busy_records" --argjson record "$record" '$records + [$record]')
+  done
+  if [ "$busy_seen" -eq 1 ]; then busy_state=busy
+  elif [ "$busy_unknown" -eq 1 ]; then busy_state=unknown
+  elif [ "$busy_records" != '[]' ]; then busy_state=idle
+  fi
+  for f in "$STATE"/*.status; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    [ "$(basename "$f")" = parent-replies.status ] && continue
+    line=$(status_declared_wait_line "$f" 2>/dev/null || true)
+    [ -n "$line" ] || continue
+    id=${f##*/}; id=${id%.status}
+    identity=$(printf '%s\n' "$line" \
+      | sed -n \
+          -e 's/.*\[job=\([-A-Za-z0-9._:][-A-Za-z0-9._:]*\)\].*/job=\1/p' \
+          -e 's/.*\[event=\([-A-Za-z0-9._:][-A-Za-z0-9._:]*\)\].*/event=\1/p' \
+      | head -1)
+    until=null
+    until=$(status_paused_until "$line" 2>/dev/null || true)
+    case "$until" in ''|*[!0-9]*) until=null ;; esac
+    record=$(jq -cn --arg id "$id" --arg line "$(printf '%s' "$line" | cut -c1-500)" \
+      --arg identity "$identity" --argjson until "$until" \
+      '{task:$id,line:$line,identity:(if $identity == "" then null else $identity end),until_epoch:$until}')
+    waits=$(jq -cn --argjson waits "$waits" --argjson record "$record" '$waits + [$record]')
+  done
+  jq -n --argjson queue_available "$(if [ -f "$queue" ] && [ ! -L "$queue" ]; then printf true; else printf false; fi)" \
+    --argjson queue_count "$queue_count" --argjson queue_first "$queue_first" \
+    --argjson beacon_available "$(if [ -f "$beacon" ] && [ ! -L "$beacon" ]; then printf true; else printf false; fi)" \
+    --argjson beacon_epoch "$beacon_epoch" --argjson beacon_age "$beacon_age" \
+    --arg busy_state "$busy_state" --argjson busy_records "$busy_records" \
+    --argjson waits "$waits" \
+    '{schema:"fm-secondmate-supervision.v1",
+      queue:{available:$queue_available,count:$queue_count,first:$queue_first},
+      beacon:{available:$beacon_available,mtime_epoch:$beacon_epoch,age_seconds:$beacon_age},
+      busy:{state:$busy_state,records:$busy_records},
+      declared_waits:{count:($waits|length),records:$waits}}'
+}
+
 secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
+  local supervision_file
+  supervision_file=$(mktemp "${TMPDIR:-/tmp}/fm-supervision-summary.XXXXXX") || return 1
+  if ! secondmate_supervision_json > "$supervision_file"; then
+    rm -f -- "$supervision_file"
+    return 1
+  fi
   jq -n \
     --arg generated "$SNAPSHOT_NOW" \
     --argjson generated_epoch "$SNAPSHOT_EPOCH" \
@@ -1002,7 +1094,8 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
     --argjson decisions_n "$FM_SNAPSHOT_SECONDMATE_DECISIONS" \
     --argjson landed_n "$FM_SNAPSHOT_SECONDMATE_LANDED_PER_HOME" \
     --slurpfile backlog "$1" \
-    --slurpfile tasks "$2" --slurpfile contributions "$CONTRIBUTIONS_JSON_FILE" "$FM_LANDED_JQ_DEFS"'
+    --slurpfile tasks "$2" --slurpfile contributions "$CONTRIBUTIONS_JSON_FILE" \
+    --slurpfile supervision "$supervision_file" "$FM_LANDED_JQ_DEFS"'
     ($backlog[0]) as $backlog
     | ($tasks[0]) as $tasks
     | def trunc($n):
@@ -1173,8 +1266,12 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
           (if ($queued_all | length) > $queued_n then {surface:"queued",count:(($queued_all | length) - $queued_n)} else empty end),
           (if ($tasks | length) > $child_n then {surface:"endpoints",count:(($tasks | length) - $child_n)} else empty end),
           (if $landed_n > 0 and ($landed_all | length) > $landed_n then {surface:"landed",count:(($landed_all | length) - $landed_n)} else empty end)
-        ]
+        ],
+        supervision:$supervision[0]
       }'
+  local rc=$?
+  rm -f -- "$supervision_file"
+  return "$rc"
 }
 
 # Current registered-secondmate aggregation.

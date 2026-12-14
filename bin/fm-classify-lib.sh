@@ -349,6 +349,30 @@ status_is_job_wait() {  # <status-line>
   case "$__fm_jw_note" in \[wait=job\]*) return 0 ;; *) return 1 ;; esac
 }
 
+# Print the durable owner identity from a job wait as `job=<id>` or
+# `event=<id>`. A wait tag without an identity is intentionally not a bound
+# wait: text in the note cannot prove that an existing scheduler or
+# process-event source will wake the owner.
+status_job_wait_identity() {  # <status-line>
+  local line=$1 token
+  status_is_job_wait "$line" || return 1
+  token=$(printf '%s\n' "$line" \
+    | sed -n \
+        -e 's/.*\[job=\([-A-Za-z0-9._:][-A-Za-z0-9._:]*\)\].*/job=\1/p' \
+        -e 's/.*\[event=\([-A-Za-z0-9._:][-A-Za-z0-9._:]*\)\].*/event=\1/p' \
+    | head -1)
+  [ -n "$token" ] || return 1
+  printf '%s\n' "$token"
+}
+
+# A job wait is structurally bound only when it names an existing owner class
+# and a bounded UTC clearing time. The owner itself is checked by the watcher;
+# this helper only validates the status-line contract.
+status_job_wait_bound() {  # <status-line>
+  status_job_wait_identity "$1" >/dev/null || return 1
+  status_paused_until "$1" >/dev/null
+}
+
 # 0 if a status line's leading verb is the pause verb (paused: <reason>). A pure
 # read of the line itself, so the daemon's classify_stale can reuse the last line
 # it already read without a fm-crew-state.sh call. Matches only the verb before the

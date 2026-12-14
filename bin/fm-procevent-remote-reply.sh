@@ -95,6 +95,8 @@ DOCUMENT_LOCAL_FAILURE=2
 . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
 # shellcheck source=bin/fm-pending-reply-lib.sh
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
+# shellcheck source=bin/fm-parent-channel-lib.sh
+. "$SCRIPT_DIR/fm-parent-channel-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 usage() { sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
@@ -503,8 +505,16 @@ normalize_payload() { # <source> <destination>
 # instead, because delivery state can change between replays.
 # Returns 0 appended, 1 already present, 2 the write itself failed.
 append_status_once() { # <status-file> <line>
+  local tmp rc=0
   grep -Fqx -- "$2" "$1" 2>/dev/null && return 1
-  printf '%s\n' "$2" >> "$1" || return 2
+  tmp=$(umask 077; mktemp "$(dirname "$1")/.remote-reply-line.XXXXXX") || return 2
+  if ! printf '%s\n' "$2" > "$tmp"; then
+    rm -f -- "$tmp"
+    return 2
+  fi
+  fm_parent_channel_guarded_append_file "$1" "$tmp" || rc=$?
+  rm -f -- "$tmp"
+  [ "$rc" -eq 0 ] || return 2
   return 0
 }
 
@@ -680,11 +690,11 @@ EOF
   stage_mirror_lines "$normalized_payload" "$mirrored" "$source_record" "$status_file" \
     "$status_additions" "$source_additions" \
     || { fm_lock_release "$lock"; die "cannot stage remote reply mirror identity"; }
-  cat "$status_additions" >> "$status_file" \
-    || { fm_lock_release "$lock"; die "cannot append remote reply"; }
+  fm_parent_channel_guarded_append_file "$status_file" "$status_additions" \
+    || { fm_lock_release "$lock"; die "cannot append remote reply (append-only prefix changed or write failed)"; }
   appended=$(LC_ALL=C awk 'END { print NR + 0 }' "$status_additions") \
     || { fm_lock_release "$lock"; die "cannot count appended remote replies"; }
-  cat "$source_additions" >> "$source_record" \
+  fm_parent_channel_guarded_append_file "$source_record" "$source_additions" \
     || { fm_lock_release "$lock"; die "cannot commit remote reply mirror identity"; }
   # A note, never a decision: it stays visible without entering the open-decision
   # fold, so it cannot stand open the way a keyed block did.

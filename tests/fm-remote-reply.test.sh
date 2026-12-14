@@ -856,6 +856,7 @@ assert_no_grep 'needs-decision [key=replay-decision]: pick report=data/remote-se
   "$PARENT/state/ios.status" "retrying after document arrival appended a rewritten duplicate"
 assert_present "$PARENT/data/remote-secondmates/ios/data/reply/replay.md" \
   "the retry did not fetch the document that had since arrived"
+rm -f "$PARENT/state/ios.status.append-guard"
 printf 'resolved [key=replay-decision]: selection complete\n' >> "$PARENT/state/ios.status"
 assert_not_contains "$(status_open_decisions "$PARENT/state/ios.status")" $'replay-decision\t' \
   "the replay decision fixture did not close before cursor-loss recapture"
@@ -885,6 +886,7 @@ pass "source-line identity survives commit failure and cursor-loss recapture"
 export FM_PENDING_REPLY_GRACE_SECS=0
 # Answer the mate's earlier decisions and blocker first: a recovery repost waits
 # while the mate has one of its own open (tests/fm-pending-reply.test.sh).
+rm -f "$PARENT/state/ios.status.append-guard"
 printf 'resolved [key=%s]: answered\n' rough-cut-version ctl default >> "$PARENT/state/ios.status"
 ESCALATED_CORR=$(fm_pending_reply_create "$PARENT" "$PARENT/state" ios 'confirm the notarization')
 [ -n "$ESCALATED_CORR" ] || fail "could not create the pending-reply record to escalate"
@@ -1190,6 +1192,7 @@ pass "truncation is detected, escalated once, and not silently rebased"
 # The break does not advance the cursor, so a later read of the unchanged
 # remote log reports the same break. An operator resolve in between must not
 # make that repeat look like a new break.
+rm -f "$PARENT/state/ios.status.append-guard"
 printf '%s\n' 'resolved [key=remote-reply-continuity-ios]: operator accepted the break' \
   >> "$PARENT/state/ios.status"
 [ -z "$(status_open_decisions "$PARENT/state/ios.status")" ] \
@@ -1253,6 +1256,7 @@ break_repaired_route() { # <label> [expected-handle-status]
 resolve_and_extend_route() { # <label> <log-content>
   local label=$1 content=$2 bytes blocked_before
   blocked_before=$(grep -cF 'blocked [key=remote-reply-continuity-ios]' "$PARENT/state/ios.status")
+  rm -f "$PARENT/state/ios.status.append-guard"
   printf '%s\n' 'resolved [key=remote-reply-continuity-ios]: operator accepted the break' \
     >> "$PARENT/state/ios.status"
   printf '%s' "$content" > "$REMOTE/state/parent-replies.status"
@@ -1313,6 +1317,7 @@ awk '
   { print }
 ' "$PARENT/state/ios.status" > "$TMP_ROOT/ios-status-old-format"
 mv "$TMP_ROOT/ios-status-old-format" "$PARENT/state/ios.status"
+rm -f "$PARENT/state/ios.status.append-guard"
 printf '%s\n' 'resolved [key=remote-reply-continuity-ios]: operator accepted the break' \
   >> "$PARENT/state/ios.status"
 [ -z "$(status_open_decisions "$PARENT/state/ios.status")" ] \
@@ -1357,6 +1362,7 @@ pass "a later continuity break after the cursor moves without retirement opens t
 
 # Retire, put the same bytes back, and break at the same offset. The retirement
 # count makes that line new, so the decision opens once. The repeat stays silent.
+rm -f "$PARENT/state/ios.status.append-guard"
 printf '%s\n' 'resolved [key=remote-reply-continuity-ios]: operator accepted the break' \
   >> "$PARENT/state/ios.status"
 [ -z "$(status_open_decisions "$PARENT/state/ios.status")" ] \

@@ -2219,15 +2219,23 @@ recorded_child_result() {  # <state> <corr>
 # result. <task> is a child id or empty; <doc> is a document pointer or empty.
 received_result() {  # <fakebin> <mate-home> <parent-home> <mate-id> <task> <doc>
   local fb=$1 mate=$2 home=$3 mate_id=$4 task=$5 doc=$6 corr
-  local -a flags=() tail=()
   mkdir -p "$home/config" "$mate/config"
   touch "$home/config/reply-child-state" "$mate/config/reply-child-state"
-  [ -z "$task" ] || flags+=(--task "$task")
-  [ -z "$doc" ] || { flags+=(--doc); tail+=("$doc"); }
   corr=$(FM_PENDING_REPLY_NOW=9300 fm_pending_reply_create "$home" "$home/state" "$mate_id" "how far is the repacking")
   FM_PENDING_REPLY_NOW=9300 fm_pending_reply_mark_delivered "$home/state" "$corr"
-  PATH="$fb:$PATH" FM_HOME="$mate" "$REPORT" "${flags[@]}" "done" "$corr" \
-    "${tail[@]}" "narrow fix done" > /dev/null || fail "helper report failed"
+  if [ -n "$task" ] && [ -n "$doc" ]; then
+    PATH="$fb:$PATH" FM_HOME="$mate" "$REPORT" --task "$task" --doc \
+      "done" "$corr" "$doc" "narrow fix done" > /dev/null || fail "helper report failed"
+  elif [ -n "$task" ]; then
+    PATH="$fb:$PATH" FM_HOME="$mate" "$REPORT" --task "$task" \
+      "done" "$corr" "narrow fix done" > /dev/null || fail "helper report failed"
+  elif [ -n "$doc" ]; then
+    PATH="$fb:$PATH" FM_HOME="$mate" "$REPORT" --doc \
+      "done" "$corr" "$doc" "narrow fix done" > /dev/null || fail "helper report failed"
+  else
+    PATH="$fb:$PATH" FM_HOME="$mate" "$REPORT" "done" "$corr" \
+      "narrow fix done" > /dev/null || fail "helper report failed"
+  fi
   FM_PENDING_REPLY_NOW=9300 fm_pending_reply_try_resolve "$home/state" "$corr" || fail "helper report should resolve the request"
   recorded_child_result "$home/state" "$corr"
 }

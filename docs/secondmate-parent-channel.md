@@ -40,6 +40,7 @@ The pending-reply guard may restate only the correlated line from a local mate's
 Other correlated mate-home status lines remain wrong-home evidence, while a remote home's routed `state/parent-replies.status` is already the parent channel and is not classified as wrong-home.
 The mate home's own status scans treat that remote channel the same way: `status_scan_parent_channel_exclude` in `bin/fm-classify-lib.sh` resolves the outbound path through the same `bin/fm-parent-channel-lib.sh` binding, and the watcher's signal scan and heartbeat backstop, the away-mode daemon's catch-all scan, and the fleet-wide folds skip exactly that resolved path, never a file name.
 The remote reply adapter already mirrors every channel line into the parent home, so folding the channel again here would only spin spurious wakes and a phantom `parent-replies` task, while a `parent-replies.status` in a main home or in a local mate is an ordinary task log that keeps folding and waking.
+A channel writer records a sidecar byte count and SHA-256 prefix digest. It refuses an append when any earlier byte changed, so an in-place rewrite cannot be hidden by a later valid line. After an operator verifies and repairs the channel, removing that sidecar starts a new append observation; the reader's existing continuity check remains fail-closed.
 A missed-reply escalation includes the complete first sighting path and line number in readable shell-escaped form.
 A correlated reply answers the request, not the work behind it.
 [Correlated reply child state](configuration.md#correlated-reply-child-state-configreply-child-state) describes the optional record path and its separate parent and secondmate opt-ins.
@@ -61,6 +62,7 @@ It also covers the registration-time ready line and its withholding until checks
 `tests/fm-brief.test.sh` pins the charter's channel rule.
 `tests/fm-pending-reply.test.sh` covers helper-selected local routing, remote-channel classification, same-basename restatement before false escalation, readable wrong-home diagnostics, the rule that arbitrary mate-home sightings never acknowledge a reply, default compatibility with existing settings, and the opted-in child result recorded on a correlated reply, including unfinished and finished children, missing or hand-written results, a routine resolution that appends no parent line, and an escalation close note that repeats the recorded child result.
 `tests/fm-parent-channel-scan-exclusion.test.sh` covers the home-shape-aware scan exclusion against real remote, main-home, and local-mate fixtures: the watcher signal scan, both heartbeat backstops, the fleet-wide folds, and the real `fm-wake-drain.sh` end to end.
+`tests/fm-classify-corr-token.test.sh` covers normal append, prefix-rewrite refusal, manual reconnect, and the owner/deadline grammar for bounded job waits. `tests/fm-remote-secondmate-lifecycle-e2e.test.sh` covers remote queue-stall observation from the remote home's structured summary, including one parent alert and no local substitute.
 
 ## Live verification
 

@@ -1265,6 +1265,44 @@ printf '%s' "$SNAPSHOT" | jq -e '.secondmate_current.records | any(.id == "local
 pass "fleet snapshot projects mixed local and remote structured state"
 rm -f "$PARENT/state/.wake-queue"
 
+# Queue-stall observation for a remote mate reads the remote home's own
+# structured supervision summary. The parent must not inspect or replace the
+# remote queue locally: only the remote summary is copied through fm-on, and a
+# frozen remote row produces one parent wake after the observation interval.
+printf '%s\t7\tcheck\trouted\tcheck: routed row\n' "$(( $(date +%s) - 10 ))" \
+  > "$REMOTE_HOME/state/.wake-queue"
+touch "$REMOTE_HOME/state/.last-watcher-beat"
+remote_env "$ROOT/bin/fm-on.sh" ios fm-home-summary-refresh.sh >/dev/null \
+  || fail "remote fixture did not refresh its supervision summary"
+WATCH_REMOTE_STALL="$TMP_ROOT/watch-remote-stall"
+mkdir -p "$WATCH_REMOTE_STALL"
+cp "$PARENT/state/ios.meta" "$WATCH_REMOTE_STALL/ios.meta"
+touch "$WATCH_REMOTE_STALL/home-summary.json"
+FM_STATE_OVERRIDE="$WATCH_REMOTE_STALL" FM_SECONDMATE_WAKE_STALL_SECS=1 FM_POLL=1 \
+  FM_SECONDMATE_LIVENESS_SECS=99999999 FM_SIGNAL_GRACE=0 \
+  FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+  remote_env exec "$ROOT/bin/fm-watch.sh" \
+  > "$TMP_ROOT/watch-remote-stall.out" 2> "$TMP_ROOT/watch-remote-stall.err" &
+watch_pid=$!
+watch_deadline=$((SECONDS + 30))
+while kill -0 "$watch_pid" 2>/dev/null && [ "$SECONDS" -lt "$watch_deadline" ]; do
+  sleep 0.1
+done
+if kill -0 "$watch_pid" 2>/dev/null; then
+  kill "$watch_pid" 2>/dev/null || true
+  fail "the remote queue-stall watcher did not finish: $(cat "$TMP_ROOT/watch-remote-stall.out" "$TMP_ROOT/watch-remote-stall.err" 2>/dev/null)"
+fi
+wait "$watch_pid" \
+  || fail "the remote queue-stall watcher failed: $(cat "$TMP_ROOT/watch-remote-stall.err" 2>/dev/null)"
+grep -F 'check: secondmate wake-loop stalled: mate=ios row=7' \
+  "$TMP_ROOT/watch-remote-stall.out" >/dev/null \
+  || fail "a frozen remote queue did not produce a parent stall wake: $(cat "$TMP_ROOT/watch-remote-stall.out" 2>/dev/null)"
+[ "$(grep -c 'secondmate-wake-loop-ios-' "$WATCH_REMOTE_STALL/.wake-queue" || true)" -eq 1 ] \
+  || fail "the frozen remote queue produced more than one parent stall wake"
+[ ! -e "$WATCH_REMOTE_STALL/ios.state" ] \
+  || fail "remote queue observation created a local secondmate substitute"
+pass "remote queue-stall observation compares the remote summary and alerts once without a local substitute"
+
 # The remote code root updates independently, then the persistent home imports
 # and fast-forwards to that host-local commit without touching project clones.
 REMOTE_SEED="$TMP_ROOT/firstmate-seed"
