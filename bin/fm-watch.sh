@@ -457,6 +457,9 @@ STALE_ESCALATE_SECS=${FM_STALE_ESCALATE_SECS:-240}  # idle secs before a provabl
 # Set generously above any legitimate interval without observable progress,
 # including silent long tool calls, builds, or test runs.
 BUSY_TURN_MAX_SECS=${FM_BUSY_TURN_MAX_SECS:-3600}
+case "$BUSY_TURN_MAX_SECS" in ''|*[!0-9]*|0) BUSY_TURN_MAX_SECS=3600 ;; esac
+FM_REMOTE_STALL_SUMMARY_MAX_BYTES=${FM_REMOTE_STALL_SUMMARY_MAX_BYTES:-262144}
+case "$FM_REMOTE_STALL_SUMMARY_MAX_BYTES" in ''|*[!0-9]*|0) FM_REMOTE_STALL_SUMMARY_MAX_BYTES=262144 ;; esac
 # Optional foreground Pi model observation. Invalid/unset/zero stays off; a
 # current stream silent past this many seconds crosses BUSY_TURN_MAX_SECS early
 # and names that silence in its escalation reason.
@@ -1014,6 +1017,54 @@ secondmate_oldest_queue_row() {  # <queue-path>
   ' "$queue" 2>/dev/null || true
 }
 
+# Remote secondmates own their queue and endpoint. The parent reads one
+# structured summary published by that home through fm-on's path-confined file
+# reader, then compares only the summary's queue position, beacon, busy verdict,
+# and declared-wait count. A failed SSH read, an old or malformed summary, and an
+# unknown busy verdict remain unknown. No remote queue row is consumed and no
+# local replacement endpoint is created.
+FM_REMOTE_QUEUE_STATUS=unknown
+FM_REMOTE_QUEUE_ROW=
+FM_REMOTE_BUSY_STATE=unknown
+FM_REMOTE_BEACON_AGE=
+FM_REMOTE_WAIT_COUNT=
+secondmate_remote_queue_observe() {  # <secondmate-id> <stall-threshold>
+  local id=$1 threshold=$2 state_out summary rc first_epoch first_seq
+  FM_REMOTE_QUEUE_STATUS=unknown
+  FM_REMOTE_QUEUE_ROW=
+  FM_REMOTE_BUSY_STATE=unknown
+  FM_REMOTE_BEACON_AGE=
+  FM_REMOTE_WAIT_COUNT=
+  state_out=$({ "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh state "$id"; } < /dev/null 2>/dev/null) || rc=$?
+  [ "${rc:-0}" -eq 0 ] && [ "$(printf '%s\n' "$state_out" | tail -1)" = alive ] || return 0
+  summary=$({ "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-file.sh get state/home-summary.json "${FM_REMOTE_STALL_SUMMARY_MAX_BYTES:-262144}"; } < /dev/null 2>/dev/null) || return 0
+  if ! jq -e --argjson threshold "$threshold" '
+      (.schema == "fm-secondmate-home-summary.v1")
+      and (.generated_epoch | type) == "number"
+      and (.supervision.schema == "fm-secondmate-supervision.v1")
+      and (.supervision.queue.available == true)
+      and (.supervision.beacon.available == true)
+      and (.supervision.busy.state | type) == "string"
+      and (.supervision.declared_waits.count | type) == "number"
+      and .generated_epoch <= (now | floor)
+      and ((now | floor) - .generated_epoch) <= ($threshold + 600)
+    ' <<<"$summary" >/dev/null 2>&1; then
+    return 0
+  fi
+  FM_REMOTE_BEACON_AGE=$(jq -r '.supervision.beacon.age_seconds // empty' <<<"$summary")
+  FM_REMOTE_BUSY_STATE=$(jq -r '.supervision.busy.state // "unknown"' <<<"$summary")
+  FM_REMOTE_WAIT_COUNT=$(jq -r '.supervision.declared_waits.count // 0' <<<"$summary")
+  first_epoch=$(jq -r '.supervision.queue.first.epoch // empty' <<<"$summary")
+  first_seq=$(jq -r '.supervision.queue.first.seq // empty' <<<"$summary")
+  case "$first_epoch:$first_seq" in
+    :*|*:) FM_REMOTE_QUEUE_STATUS=known; return 0 ;;
+    *[!0-9:]*) return 0 ;;
+  esac
+  FM_REMOTE_QUEUE_ROW=$(jq -r '[.supervision.queue.first.epoch,.supervision.queue.first.seq,.supervision.queue.first.kind,.supervision.queue.first.key,.supervision.queue.first.payload] | @tsv' <<<"$summary")
+  [ -n "$FM_REMOTE_QUEUE_ROW" ] || return 0
+  FM_REMOTE_QUEUE_STATUS=known
+}
+
 # 0 iff <task> is demonstrably inside an active turn, through the watcher's own
 # busy-state knowledge: an exact busy verdict from the semantic contract, bounded
 # by the same BUSY_TURN_MAX_SECS that stops a busy pane from proving liveness
@@ -1033,6 +1084,35 @@ secondmate_in_active_turn() {  # <window> <idle>
   watcher_capture "$(window_backend "$w")" "$w" 40 "$(window_label "$w")" || return 1
   tail40=$WATCHER_CAPTURE
   window_is_busy "$w" "$tail40"
+}
+
+# Return success only when a declared job wait still names a known owner. A
+# process-event owner is live only when its registered source and claim both
+# validate; a generic job is accepted only from the existing local scheduler
+# records. A prose note is never an owner proof.
+job_wait_owner_present() {  # <status-line>
+  local line=$1 identity type id source state candidate
+  identity=$(status_job_wait_identity "$line" 2>/dev/null) || return 1
+  type=${identity%%=*}
+  id=${identity#*=}
+  case "$type" in
+    event)
+      source="$STATE/procevent/$id.source"
+      [ -f "$source" ] && [ ! -L "$source" ] || return 1
+      fm_procevent_claim_state_locked "$id" >/dev/null 2>&1
+      return $?
+      ;;
+    job)
+      for candidate in "$STATE/jobs/$id/state" "$STATE/$id.job" "$STATE/.job-$id.owner"; do
+        [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
+        state=$(head -n 1 "$candidate" 2>/dev/null || true)
+        case "$state" in
+          queued|running|active) return 0 ;;
+        esac
+      done
+      ;;
+  esac
+  return 1
 }
 
 # Set SECONDMATE_BUSY_CLASS to the first token of the semantic busy
@@ -1121,16 +1201,23 @@ secondmate_wake_stall_tick() {
     [ "$kind" = secondmate ] || continue
     watcher_checkpoint
     remote_host=$(fm_meta_get "$meta" remote_host)
-    [ -z "$remote_host" ] || continue
     task=${meta##*/}
     task=${task%.meta}
     case "$task" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
-    home=$(fm_meta_get "$meta" home)
-    [ -n "$home" ] || continue
-    [ -f "$home/.fm-secondmate-home" ] && [ ! -L "$home/.fm-secondmate-home" ] || continue
-    [ "$(cat "$home/.fm-secondmate-home" 2>/dev/null || true)" = "$task" ] || continue
-    queue="$home/state/.wake-queue"
-    row=$(secondmate_oldest_queue_row "$queue")
+    if [ -n "$remote_host" ]; then
+      secondmate_remote_queue_observe "$task" "$threshold"
+      [ "$FM_REMOTE_QUEUE_STATUS" = known ] || continue
+      [ -n "$FM_REMOTE_BEACON_AGE" ] && [ -n "$FM_REMOTE_WAIT_COUNT" ] || continue
+      row=$FM_REMOTE_QUEUE_ROW
+      queue=
+    else
+      home=$(fm_meta_get "$meta" home)
+      [ -n "$home" ] || continue
+      [ -f "$home/.fm-secondmate-home" ] && [ ! -L "$home/.fm-secondmate-home" ] || continue
+      [ "$(cat "$home/.fm-secondmate-home" 2>/dev/null || true)" = "$task" ] || continue
+      queue="$home/state/.wake-queue"
+      row=$(secondmate_oldest_queue_row "$queue")
+    fi
     marker="$STATE/.secondmate-wake-stall-$task"
     progress_marker="$STATE/.secondmate-wake-progress-$task"
     ring_marker="$STATE/.secondmate-wake-ring-$task"
@@ -1174,14 +1261,18 @@ EOF
     [ "$episode_alerted" -eq 0 ] || continue
     idle=$((now - observed_at))
     [ "$idle" -ge "$threshold" ] || continue
-    w=$(fm_backend_target_of_meta "$meta")
-    ! secondmate_in_active_turn "$w" "$idle" || continue
+    if [ -n "$remote_host" ]; then
+      [ "$FM_REMOTE_BUSY_STATE" = busy ] && [ "$idle" -lt "$BUSY_TURN_MAX_SECS" ] && continue
+    else
+      w=$(fm_backend_target_of_meta "$meta")
+      ! secondmate_in_active_turn "$w" "$idle" || continue
+    fi
     already_rung=0
     if [ -e "$ring_marker" ] || [ -L "$ring_marker" ]; then
       [ -f "$ring_marker" ] && [ ! -L "$ring_marker" ] || return 1
       [ "$(cat "$ring_marker" 2>/dev/null || true)" = "$row_key" ] && already_rung=1
     fi
-    if [ "$already_rung" -eq 0 ] && secondmate_idle_ring_safe "$w"; then
+    if [ -z "$remote_host" ] && [ "$already_rung" -eq 0 ] && secondmate_idle_ring_safe "$w"; then
       if secondmate_ring_to_drain "$task" "$w"; then
         fm_wake_secondmate_ring_marker_write "$task" "$row_key" || return 1
         fm_wake_secondmate_progress_marker_write "$task" "$now" "$row_key" || return 1
@@ -2663,10 +2754,41 @@ paused_recheck_silent() {  # <window> <statusf> <key> <declaration> <status-age>
 # wording; a caller that reached the bounded cadence off pause tracking alone, with
 # no declaring verb left on the log, keeps the external-wait wording it always had.
 handle_paused_stale() {  # <window> <task> <hash>
-  local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age rc snapshot pause_age silent=0
+  local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age rc snapshot pause_age silent=0 identity
   if paused_wait_superseded "$win" "$task"; then return 0; fi
   key=$(window_key "$win")
-  pause_overdue_reconcile "$task" "$STATE/$task.status"; rc=$?
+  statusf="$STATE/$task.status"
+  last=$(status_declared_wait_line "$statusf")
+  now=$(date +%s)
+  if status_is_job_wait "$last"; then
+    identity=$(status_job_wait_identity "$last" 2>/dev/null || true)
+    until=$(status_paused_until "$last" 2>/dev/null || true)
+    if [ -z "$identity" ] || [ -z "$until" ]; then
+      printf '%s' "$h" > "$STATE/.stale-$key"
+      : > "$STATE/.paused-$key"
+      wedge_episode_end "$key"
+      clear_write_tracking "$key"
+      declaration="job-wait-unverified:$(fm_wake_signal_sig "$statusf" || true)"
+      resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" 0 \
+        "stale: $win (paused job wait has no verifiable owner identity and deadline; inspect the process-event or scheduler binding)" \
+        "$declaration" 0
+      triage_log "surfaced unverified job wait: $win"
+      return 0
+    fi
+    if [ "$now" -ge "$until" ] && ! job_wait_owner_present "$last"; then
+      printf '%s' "$h" > "$STATE/.stale-$key"
+      : > "$STATE/.paused-$key"
+      wedge_episode_end "$key"
+      clear_write_tracking "$key"
+      declaration="job-wait-owner-missing:$identity:$(fm_wake_signal_sig "$statusf" || true)"
+      resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" 0 \
+        "stale: $win (paused job wait expired without owner $identity; inspect the completion event or scheduler)" \
+        "$declaration" 0
+      triage_log "surfaced expired job wait without owner: $win"
+      return 0
+    fi
+  fi
+  pause_overdue_reconcile "$task" "$statusf"; rc=$?
   if [ "$rc" -eq 0 ]; then
     triage_log "absorbed stale (overdue pause decision remains open): $win"
     return 0
@@ -2675,13 +2797,10 @@ handle_paused_stale() {  # <window> <task> <hash>
   : > "$STATE/.paused-$key"
   wedge_episode_end "$key"
   clear_write_tracking "$key"
-  statusf="$STATE/$task.status"
   snapshot="$(stat_devino "$statusf"):$(_fm_status_file_size "$statusf")"
   mtime=$(stat_mtime "$statusf")
   case "$mtime" in ''|*[!0-9]*) mtime=$(date +%s) ;; esac
-  now=$(date +%s)
   age=$(( now - mtime ))
-  last=$(status_declared_wait_line "$statusf")
   min_age=$PAUSE_RESURFACE_SECS
   declaration="declared:$(fm_wake_signal_sig "$statusf" || true)"
   # A lane parked on review stopped its agent on purpose; bin/fm-park.sh's tick

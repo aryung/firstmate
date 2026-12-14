@@ -552,7 +552,9 @@ Bound that command by what your harness lets one command run: in Pi pass the bas
 Give any `--wait` a duration a little under that bound.
 When the bound passes with nothing changed, run the same blocking command again, with no status check in between.
 The one exception is `respond`: it sent its answer before it began waiting, so reattach with `no-mistakes axi run --wait` instead, and never send the same `respond` again, because it would answer whichever gate parks next without you reading it.
-A wait your shell can watch this way needs no `paused:` line, except your own pipeline run, a long foreground command, or your own validation round, which you declare once just before its blocking hold: append `paused [wait=job] [at=<epoch>]:` once just before its first blocking command, then stay in the command, and never append it again as you reissue that command.
+A wait your shell can watch this way needs no `paused:` line, except your own pipeline run, a long foreground command, or your own validation round, which you declare once just before its blocking hold: append `paused [wait=job] [at=<epoch>] [event=<source-id>] until <YYYY-MM-DDTHH:MM:SSZ>:` or the equivalent existing scheduler `[job=<job-id>]` form once just before its first blocking command, then stay in the command, and never append it again as you reissue that command.
+The `event` or `job` identity must name an existing owner that will wake this task; a note that only says a background command is running is not proof. The deadline is the latest time for the owner to complete or wake the task. After that time, the watcher reports the wait when no owner record remains.
+   The legacy marker instruction append `paused [wait=job] [at=<epoch>]:` once just before its first blocking command, then stay in the command remains recognized for parking, but it is not a verified completion wait and will be reported as unbound.
 EOF
 WAIT_SECTION=${WAIT_SECTION%$'\n'}
 WAIT_BLOCK=

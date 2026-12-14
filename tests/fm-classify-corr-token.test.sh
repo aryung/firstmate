@@ -610,6 +610,10 @@ test_optional_event_time() {
   for line in 'done [at=17:00]: shipped' 'done [at=]: shipped' 'done [at=bad]: shipped' \
     'done [at=1] [at=2]: shipped' 'done [at=01700000000]: shipped' \
     'done [at=99999999999999999999]: shipped'; do
+    # The fixture intentionally replaces the log between independent cases.
+    # Remove the append guard as the manual-repair/reconnect operation before
+    # writing the new isolated prefix.
+    rm -f "$dir/state/malformed.status.append-guard"
     printf '%s\n' "$line" > "$dir/state/malformed.status"
     fm_parent_channel_append_once "$dir/state/malformed.status" 'done: shipped' \
       || fail "append after a malformed time failed"
@@ -625,6 +629,7 @@ test_optional_event_time() {
   for line in "done [at=1700000000] [corr=$CORR2]: stamped" \
     "done [corr=$CORR2] [at=1700000000]: stamped" \
     "done[at=1700000000] [corr=$CORR2]: stamped"; do
+    rm -f "$dir/state/timed.status.append-guard"
     printf '%s\n' "$line" > "$dir/state/timed.status"
     fm_parent_channel_append_once "$dir/state/timed.status" "done [corr=$CORR2]: stamped" \
       || fail "numeric time retry failed"
@@ -662,6 +667,49 @@ test_optional_event_time() {
   [ "$(wc -l < "$dir/state/note.status")" -eq 2 ] \
     || fail "a resolve duplicated a note"
   pass "optional event time preserves parsing and legacy unknown time"
+}
+
+test_parent_channel_append_guard_detects_rewrite_and_reconnects() {
+  local dir status err rc
+  dir=$(make_case append-guard)
+  status="$dir/state/replies.status"
+  printf '%s\n' 'working: first reply' > "$status"
+  fm_parent_channel_append_once "$status" 'working: second reply' \
+    || fail "normal append failed before append-only guard check"
+  printf 'X' | dd of="$status" bs=1 count=1 conv=notrunc >/dev/null 2>&1 \
+    || fail "fixture could not rewrite the append-only prefix"
+  set +e
+  err=$(fm_parent_channel_append_once "$status" 'working: rejected reply' 2>&1)
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "append-only prefix rewrite was accepted"
+  case "$err" in
+    *'append-only prefix changed'*) : ;;
+    *) fail "prefix rewrite warning was missing: $err" ;;
+  esac
+  [ "$(wc -l < "$status" | tr -d ' ')" = 2 ] \
+    || fail "a rejected rewrite changed the status line count"
+  rm -f "$status.append-guard"
+  fm_parent_channel_append_once "$status" 'working: manually verified reconnect' \
+    || fail "manual guard removal did not reconnect the append writer"
+  grep -Fxq 'working: manually verified reconnect' "$status" \
+    || fail "reconnected append was not written"
+  pass "append-only writer rejects prefix rewrites and reconnects after manual verification"
+}
+
+test_job_wait_requires_owner_identity_and_deadline() {
+  local bound='paused [wait=job] [event=procevent-42] until 2099-01-02T03:04:05Z: waiting for completion'
+  local missing_identity='paused [wait=job] until 2099-01-02T03:04:05Z: waiting for completion'
+  local missing_deadline='paused [wait=job] [job=build-42]: waiting for completion'
+  [ "$(status_job_wait_identity "$bound")" = 'event=procevent-42' ] \
+    || fail "job wait identity was not read from the event tag"
+  status_job_wait_bound "$bound" \
+    || fail "a job wait with owner identity and deadline was not accepted"
+  ! status_job_wait_bound "$missing_identity" \
+    || fail "a job wait without owner identity was accepted"
+  ! status_job_wait_bound "$missing_deadline" \
+    || fail "a job wait without a deadline was accepted"
+  pass "job waits require an owner identity and a bounded completion deadline"
 }
 
 test_captain_override_ignores_event_time() {
@@ -792,6 +840,8 @@ test_captain_override_ignores_event_time
 test_malformed_event_time_is_ordinary_bytes
 test_malformed_event_time_never_moves_the_decision_fold
 test_optional_event_time
+test_parent_channel_append_guard_detects_rewrite_and_reconnects
+test_job_wait_requires_owner_identity_and_deadline
 test_tokened_opener_opens_and_tokened_closer_closes
 test_token_is_read_through_in_every_position_it_is_written_in
 test_untokened_pair_is_unchanged
