@@ -5821,6 +5821,52 @@ spawn_send_key() { # <target> <key>
   esac
 }
 
+# Project worktree initialization. A project may commit an executable
+# .firstmate/worktree-init; once the task worktree is final (leased or adopted,
+# and freshened to its base) and before any worker starts, run it with the
+# worktree as cwd. The contract is owned by docs/configuration.md "Project
+# worktree initialization". A missing entry changes nothing; a regular file that
+# is not executable, or a symlink, is never run and is reported. A failure or
+# timeout refuses the spawn, keeps the worktree and any lease on it (never
+# --force), and names the log. The entry runs on every launch and relaunch of
+# the same worktree, so making a repeat run idempotent is the entry's job.
+spawn_run_worktree_init() {
+  local init="$WT/.firstmate/worktree-init" log bound=${FM_WORKTREE_INIT_TIMEOUT:-600} rc=0
+  [ "$KIND" != secondmate ] || return 0
+  [ -e "$init" ] || [ -L "$init" ] || return 0
+  if [ -L "$init" ] || [ ! -f "$init" ] || [ ! -x "$init" ]; then
+    echo "notice: $init is not an executable regular file; skipping project worktree initialization for $ID" >&2
+    return 0
+  fi
+  case "$bound" in ''|*[!0-9]*|0*) bound=600 ;; esac
+  log="$DATA/$ID/worktree-init.log"
+  mkdir -p "$DATA/$ID" 2>/dev/null || true
+  {
+    echo "== worktree-init for $ID in $WT (relaunch=$RELAUNCH, timeout=${bound}s) at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >>"$log" 2>/dev/null || log=/dev/null
+  (
+    cd "$WT" || exit 126
+    FM_TASK_ID=$ID FM_TASK_KIND=$KIND FM_WORKTREE=$WT FM_PROJECT=$PROJ_ABS \
+      FM_WORKTREE_INIT_RELAUNCH=$RELAUNCH \
+      fm_run_timed "$bound" "$init" </dev/null >>"$log" 2>&1
+  ) || rc=$?
+  [ "$log" = /dev/null ] || echo "== exit $rc" >>"$log" 2>/dev/null || true
+  [ "$rc" -ne 0 ] || return 0
+  if fm_timed_out "$rc"; then
+    echo "error: $init for task $ID did not finish within ${bound}s; refusing to launch a worker in an uninitialized worktree" >&2
+  else
+    echo "error: $init for task $ID failed (exit $rc); refusing to launch a worker in an uninitialized worktree" >&2
+  fi
+  [ "$log" = /dev/null ] || { echo "error: last output of $log:" >&2; tail -n 20 "$log" >&2 || true; }
+  echo "error: $WT is kept as is, with any lease on it; once inspected, fix the entry and re-run the spawn, or release the copy with 'treehouse return --force $WT' from $PROJ_ABS" >&2
+  # Keep the slot: the abort cleanup returns a clean leased copy for these
+  # backends, and a failed initialization is a copy worth inspecting.
+  HERDR_LEASED=0
+  HC_KEEP_LEASED=0
+  T3CODE_LEASED=0
+  exit 1
+}
+
 # Enter the exact copy recorded for this task immediately before trust setup and
 # launch. Herdr restores a pane's shell cwd from its durable tab layout, so a
 # treehouse subshell's foreground cwd is not enough to keep a later pane restart
@@ -6530,6 +6576,7 @@ fi
 # tab's original project directory.
 spawn_enter_recorded_worktree
 spawn_assert_agent_worktree
+spawn_run_worktree_init
 
 # Pre-register Claude's workspace trust for the directory this launch starts in,
 # at the first point that directory is known and before any per-task state is

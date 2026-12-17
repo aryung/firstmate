@@ -897,6 +897,43 @@ test_relaunch_off_opencode_removes_tracked_wiring() {
   pass "fm-spawn --relaunch: tracked opencode wiring is retired as on main"
 }
 
+test_relaunch_reruns_the_project_worktree_init_entry() {
+  local dir out
+  dir=$(new_case wtinitok rl91)
+  add_ship_task "$dir" rl91 opencode
+  mkdir -p "$dir/wt/.firstmate"
+  # shellcheck disable=SC2016 # the entry body is script text, expanded when the entry runs
+  printf '#!/bin/sh\necho "relaunch=$FM_WORKTREE_INIT_RELAUNCH" >> "$FM_WORKTREE/init-ran"\n' \
+    > "$dir/wt/.firstmate/worktree-init"
+  chmod 755 "$dir/wt/.firstmate/worktree-init"
+  git -C "$dir/wt" add .firstmate
+  git -C "$dir/wt" -c user.email=t@t -c user.name=t commit -q -m "project worktree init"
+  printf 'zsh' > "$dir/fake/command"
+  out=$(run_spawn "$dir" rl91 --relaunch --harness claude)
+  assert_contains "$out" "spawned rl91 harness=claude" "a relaunch with a succeeding entry should complete"
+  assert_grep 'relaunch=1' "$dir/wt/init-ran" "the relaunch did not run the entry on the same worktree"
+  pass "fm-spawn --relaunch: the project worktree init entry runs on the same worktree"
+}
+
+test_relaunch_refuses_when_the_project_worktree_init_entry_fails() {
+  local dir out status
+  dir=$(new_case wtinitfail rl92)
+  add_ship_task "$dir" rl92 opencode
+  mkdir -p "$dir/wt/.firstmate"
+  printf '#!/bin/sh\necho "entry broke" >&2\nexit 9\n' > "$dir/wt/.firstmate/worktree-init"
+  chmod 755 "$dir/wt/.firstmate/worktree-init"
+  git -C "$dir/wt" add .firstmate
+  git -C "$dir/wt" -c user.email=t@t -c user.name=t commit -q -m "project worktree init"
+  printf 'zsh' > "$dir/fake/command"
+  out=$(run_spawn "$dir" rl92 --relaunch --harness claude)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a relaunch must refuse when the project entry fails"
+  assert_contains "$out" "failed (exit 9)" "the refusal did not name the entry failure"
+  assert_not_contains "$out" "spawned rl92" "the relaunch reported success after a failed entry"
+  [ -d "$dir/wt/.firstmate" ] || fail "the failed entry's worktree was not kept"
+  pass "fm-spawn --relaunch: a failing project worktree init entry refuses and keeps the worktree"
+}
+
 test_relaunch_from_a_raw_polytoken_launch_keeps_the_project_layers() {
   local dir out
   dir=$(new_case polytokenrawprior rl46)
@@ -3488,6 +3525,8 @@ SH
 }
 
 test_relaunch_off_opencode_removes_tracked_wiring
+test_relaunch_reruns_the_project_worktree_init_entry
+test_relaunch_refuses_when_the_project_worktree_init_entry_fails
 test_exit_and_relaunch_remove_the_dialog_file
 test_exit_removes_the_dialog_file_before_releasing_the_lock
 test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint

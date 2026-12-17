@@ -17,6 +17,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Replies on GitHub issues the home opened | Enable [`config/contribution-issue-replies`](#issue-replies-configcontribution-issue-replies) only if you accept the prompt injection risk of letting anyone, including untrusted non-maintainers, wake the agent with a reply. |
 | Stopping idle workers while a PR awaits review, and cleanup on merge | [Park on review](#park-on-review) |
 | Disk reclaimed from a finished task's pool slot | [Pool slot reclaim](#pool-slot-reclaim-configreclaim-pool-slots) |
+| A project preparing each new task worktree, such as a sparse checkout | [Project worktree initialization](#project-worktree-initialization-firstmateworktree-init) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -1016,6 +1017,31 @@ With the flag absent, no settlement or new closure notification occurs.
 The flag takes effect on the next contribution poll and is not inherited by secondmate homes.
 The observer's existing `bin/fm-contributions.sh arm` command enables polling when it is not already armed.
 The [captain-hold policy](../.agents/skills/captain-hold-lifecycle/SKILL.md#policy) owns when a forge event may settle a question.
+
+## Project worktree initialization (.firstmate/worktree-init)
+
+A project may commit an executable `.firstmate/worktree-init` at its repository root so that every task worktree is prepared before a worker starts.
+The entry is project content, so it travels with the repository and needs no Firstmate configuration.
+Treehouse discards repository hooks, which makes this the only project-owned initialization point in a spawn.
+
+When `bin/fm-spawn.sh` has the task's worktree final - leased from the pool or adopted, and freshened to its base - and before any worker starts, it runs the entry with these rules:
+
+- Path: `.firstmate/worktree-init` inside the task worktree, so it is the version at the worktree's base commit.
+- Eligibility: a regular, executable, non-symlink file.
+  A file that is missing runs nothing and changes nothing.
+  A file that exists but is not an executable regular file is never run; spawn prints a notice and continues.
+- Invocation: the file itself with no arguments, never through a shell string, with the worktree as cwd and stdin closed.
+- Environment: the spawn's own environment plus `FM_TASK_ID`, `FM_TASK_KIND` (`ship` or `scout`), `FM_WORKTREE`, `FM_PROJECT` (the project clone the worktree came from), and `FM_WORKTREE_INIT_RELAUNCH` (`1` on a relaunch, else `0`).
+- Output: stdout and stderr append to `data/<id>/worktree-init.log`, with a header and the exit status for each run.
+- Bound: 600 seconds by default; set `FM_WORKTREE_INIT_TIMEOUT` (whole seconds) in the spawning environment to change it.
+- Failure: a non-zero exit or the bound being hit refuses the spawn with the exit status, the last lines of the log, and the worktree path.
+  No worker starts and no backlog or task metadata is recorded as launched.
+  The worktree and any lease on it stay as they are, with nothing deleted or forced, so the entry can be fixed and the spawn re-run, or the copy released by hand after inspection.
+
+The entry runs for ship and scout spawns and again, on the same worktree, for every relaunch.
+Secondmate homes are not task worktrees and never run it.
+A reused pool slot or a relaunch can run the entry on a worktree it already prepared, so the entry must tolerate that: repeating it must converge to the same state.
+Project-side concerns, such as what the entry does and how it protects readers of files it leaves out, belong to the project.
 
 ## Pool slot reclaim (config/reclaim-pool-slots)
 
