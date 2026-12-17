@@ -189,6 +189,7 @@ tests/fm-opencode-abs-cwd-rail-live-e2e.test.sh	84
 tests/fm-opencode-primary-live-e2e.test.sh	125
 tests/fm-operational-input.test.sh	2402
 tests/fm-osc7501.test.sh	82360
+tests/fm-parent-channel-append-lock.test.sh	6000
 tests/fm-parent-channel-scan-exclusion.test.sh	3415
 tests/fm-park.test.sh	77279
 tests/fm-peek-remote.test.sh	1532

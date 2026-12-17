@@ -170,9 +170,16 @@ fm_parent_channel_hash_file() {  # <file>
   fi
 }
 
+# The lock is bin/fm-wake-lib.sh's fm_lock_* lock, the one owner of dead-holder
+# recovery: it records the holder's pid and process start time, so a holder
+# killed after taking it (the lock then outlived it, and every later append
+# timed out and returned 1) is reclaimed by the next appender, a live holder is
+# never taken, and a reused pid is not mistaken for the holder. A bare empty
+# lock directory left by an older writer is reclaimed once it is no longer
+# fresh. The lock is released here on every return path of the locked body.
 fm_parent_channel_guarded_append_file() {  # <channel-path> <append-file>
-  local path=$1 additions=$2 guard lock tmp size expected_size expected_hash
-  local actual_hash new_size new_hash i=0
+  local path=$1 additions=$2 lock i=0 rc=0
+  local STATE=${STATE:-} FM_WAKE_QUEUE FM_WAKE_QUEUE_LOCK
   [ -f "$additions" ] && [ ! -L "$additions" ] || return 1
   [ ! -L "$path" ] || return 1
   if [ ! -e "$path" ]; then
@@ -180,56 +187,63 @@ fm_parent_channel_guarded_append_file() {  # <channel-path> <append-file>
     (umask 077; : > "$path") || return 1
   fi
   [ -f "$path" ] && [ ! -L "$path" ] || return 1
-  guard=$(fm_parent_channel_append_guard_path "$path")
   lock="$path.append-lock"
-  if [ -e "$lock" ] || [ -L "$lock" ]; then
-    [ -d "$lock" ] && [ ! -L "$lock" ] || return 1
+  if ! command -v fm_lock_try_acquire >/dev/null 2>&1; then
+    STATE=$(dirname "$path")
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "$_FM_PARENT_CHANNEL_LIB_DIR/fm-wake-lib.sh"
   fi
-  while ! mkdir "$lock" 2>/dev/null; do
+  until fm_lock_try_acquire "$lock"; do
     i=$((i + 1))
     [ "$i" -le 200 ] || return 1
     sleep 0.01
   done
+  _fm_parent_channel_guarded_append_locked "$path" "$additions" || rc=$?
+  fm_lock_release "$lock"
+  return "$rc"
+}
+
+# The append itself, run with the channel's append lock held by the caller.
+_fm_parent_channel_guarded_append_locked() {  # <channel-path> <append-file>
+  local path=$1 additions=$2 guard tmp size expected_size expected_hash
+  local actual_hash new_size new_hash
+  guard=$(fm_parent_channel_append_guard_path "$path")
   if [ -e "$guard" ] || [ -L "$guard" ]; then
-    [ -f "$guard" ] && [ ! -L "$guard" ] || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    [ -f "$guard" ] && [ ! -L "$guard" ] || return 1
     {
       IFS= read -r expected_size
       IFS= read -r expected_hash
       ! IFS= read -r
-    } < "$guard" || { rmdir "$lock" 2>/dev/null || true; return 1; }
-    case "$expected_size" in ''|*[!0-9]*) rmdir "$lock" 2>/dev/null || true; return 1 ;; esac
-    case "$expected_hash" in *[!A-Fa-f0-9]*|'') rmdir "$lock" 2>/dev/null || true; return 1 ;; esac
-    [ "${#expected_hash}" -eq 64 ] || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    } < "$guard" || return 1
+    case "$expected_size" in ''|*[!0-9]*) return 1 ;; esac
+    case "$expected_hash" in *[!A-Fa-f0-9]*|'') return 1 ;; esac
+    [ "${#expected_hash}" -eq 64 ] || return 1
     size=$(LC_ALL=C wc -c < "$path" | tr -d '[:space:]')
-    case "$size" in ''|*[!0-9]*) rmdir "$lock" 2>/dev/null || true; return 1 ;; esac
+    case "$size" in ''|*[!0-9]*) return 1 ;; esac
     if [ "$size" -lt "$expected_size" ]; then
       printf 'fm-parent-channel: append-only prefix changed: %s\n' "$path" >&2
-      rmdir "$lock" 2>/dev/null || true
       return 2
     fi
     actual_hash=$(head -c "$expected_size" "$path" | {
       if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'; else sha256sum | awk '{print $1}'; fi
-    }) || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    }) || return 1
     if [ "$actual_hash" != "$expected_hash" ]; then
       printf 'fm-parent-channel: append-only prefix changed: %s\n' "$path" >&2
-      rmdir "$lock" 2>/dev/null || true
       return 2
     fi
   else
     expected_size=$(LC_ALL=C wc -c < "$path" | tr -d '[:space:]')
-    expected_hash=$(fm_parent_channel_hash_file "$path") || { rmdir "$lock" 2>/dev/null || true; return 1; }
+    expected_hash=$(fm_parent_channel_hash_file "$path") || return 1
   fi
-  cat "$additions" >> "$path" || { rmdir "$lock" 2>/dev/null || true; return 1; }
+  cat "$additions" >> "$path" || return 1
   new_size=$(LC_ALL=C wc -c < "$path" | tr -d '[:space:]')
-  new_hash=$(fm_parent_channel_hash_file "$path") || { rmdir "$lock" 2>/dev/null || true; return 1; }
-  tmp=$(umask 077; mktemp "$guard.XXXXXX") || { rmdir "$lock" 2>/dev/null || true; return 1; }
+  new_hash=$(fm_parent_channel_hash_file "$path") || return 1
+  tmp=$(umask 077; mktemp "$guard.XXXXXX") || return 1
   if ! printf '%s\n%s\n' "$new_size" "$new_hash" > "$tmp" || ! chmod 600 "$tmp" \
     || ! mv -f -- "$tmp" "$guard"; then
     rm -f -- "$tmp"
-    rmdir "$lock" 2>/dev/null || true
     return 1
   fi
-  rmdir "$lock" 2>/dev/null || return 1
   return 0
 }
 
